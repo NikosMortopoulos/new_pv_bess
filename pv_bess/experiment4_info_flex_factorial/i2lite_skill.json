@@ -1,0 +1,49 @@
+{
+  "n_samples_full_horizon": 8736,
+  "n_samples_near_term": 819,
+  "full_horizon": {
+    "I2-lite (token-free)": {
+      "MAE": 68.95143008021832,
+      "R2": 0.06138967493632719,
+      "KendallTau": 0.27499674202021135
+    },
+    "I1 lag-persistence": {
+      "MAE": 95.0480030753778,
+      "R2": -0.8032470854384492,
+      "KendallTau": 0.2419923113142621
+    },
+    "Climatology (step-of-day)": {
+      "MAE": 75.64497529838745,
+      "R2": 0.04180720537153515,
+      "KendallTau": 0.16628951945466286
+    },
+    "I0 DAM-proxy": {
+      "MAE": 67.24647209457234,
+      "R2": 0.16163061924416666,
+      "KendallTau": 0.2566108706881665
+    }
+  },
+  "near_term_le_30min": {
+    "I2-lite (token-free)": {
+      "MAE": 71.27148008177551,
+      "R2": 0.1280172472270371,
+      "KendallTau": 0.40566006871925775
+    },
+    "I1 lag-persistence": {
+      "MAE": 76.99675348744432,
+      "R2": -0.08512514524881287,
+      "KendallTau": 0.40167253271126474
+    },
+    "Climatology (step-of-day)": {
+      "MAE": 95.2279169514931,
+      "R2": 0.001995768305237733,
+      "KendallTau": 0.10521968628015081
+    },
+    "I0 DAM-proxy": {
+      "MAE": 85.54119399238309,
+      "R2": 0.1120503752824169,
+      "KendallTau": 0.1265773306597818
+    }
+  },
+  "note": "skill over the exact gate-anchored price_hat samples the dispatch sees; full-horizon spans the whole 8h IDA block, near-term is lead <= 30 min. Target = realised single-price imbalance (EUR/MWh)."
+}

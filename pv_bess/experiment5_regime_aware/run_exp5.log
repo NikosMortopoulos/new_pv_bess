@@ -1,0 +1,44 @@
+C:\Users\nickm\Downloads\pv_bess_new\pv_bess\experiment4_info_flex_factorial\harness.py:117: UserWarning: Solution may be inaccurate. Try another solver, adjusting the solver settings, or solve with verbose=True for more information.
+  prob.solve(solver=cp.CLARABEL)
+C:\Users\nickm\Downloads\pv_bess_new\pv_bess\experiment4_info_flex_factorial\harness.py:117: UserWarning: Solution may be inaccurate. Try another solver, adjusting the solver settings, or solve with verbose=True for more information.
+  prob.solve(solver=cp.CLARABEL)
+C:\Users\nickm\pvbess_venv\Lib\site-packages\sklearn\metrics\_classification.py:2148: FutureWarning: The default value of `average` will change from None to 'binary' in 1.12.
+  warnings.warn(
+train=168 valid(Aug-Sep)=61 test=91 L=96 soc0=0.5
+fitted pf+rm [17.1s] coverage=0.9998
+A skill gate-anchored: {'MAE': 70.17, 'R2': 0.0829, 'KendallTau': 0.2574} | DAM {'MAE': 67.246, 'R2': 0.1616, 'KendallTau': 0.2566}
+A skill native T-70 : {'MAE': 64.454, 'R2': 0.1386, 'KendallTau': 0.3609} | DAM {'MAE': 67.246, 'R2': 0.1616, 'KendallTau': 0.2566}
+cache built [233.2s]
+  [coarse] I0_DAM      x F0: total=  356.15 imb=   -8.95 cap= 158.4 [4.2s]
+  [coarse] I3_perfect  x F0: total=  356.15 imb=   -8.95 cap= 158.4 [4.2s]
+  [coarse] I2_point    x F0: total=  356.15 imb=   -8.95 cap= 158.4 [4.3s]
+  [coarse] I2_regEV    x F0: total=  356.15 imb=   -8.95 cap= 158.4 [4.3s]
+  [coarse] I2_regCVaR  x F0: total=  356.15 imb=   -8.95 cap= 158.4 [3.7s]
+  [coarse] I0_DAM      x F1: total=  396.13 imb=  +31.03 cap= 158.4 [3.2s]
+  [coarse] I3_perfect  x F1: total=  546.06 imb= +180.96 cap= 158.4 [3.9s]
+  [coarse] I2_point    x F1: total=  377.47 imb=  +12.37 cap= 158.4 [15.9s]
+  [coarse] I2_regEV    x F1: total=  389.90 imb=  +24.80 cap= 158.4 [18.8s]
+  [coarse] I2_regCVaR  x F1: total=  393.94 imb=  +28.84 cap= 158.4 [24.0s]
+  [coarse] I0_DAM      x F2: total=  416.93 imb=  +63.55 cap= 146.6 [4.7s]
+  [coarse] I3_perfect  x F2: total=  649.67 imb= +310.75 cap= 132.2 [4.3s]
+  [coarse] I2_point    x F2: total=  402.68 imb=  +41.65 cap= 154.3 [19.0s]
+  [coarse] I2_regEV    x F2: total=  407.06 imb=  +53.69 cap= 146.6 [34.7s]
+  [coarse] I2_regCVaR  x F2: total=  415.80 imb=  +62.42 cap= 146.6 [34.7s]
+  [fine] I0_DAM      x F0: total=  356.15 imb=   -8.95 cap= 158.4 [4.3s]
+  [fine] I3_perfect  x F0: total=  356.15 imb=   -8.95 cap= 158.4 [4.2s]
+  [fine] I2_point    x F0: total=  356.15 imb=   -8.95 cap= 158.4 [4.1s]
+  [fine] I2_regEV    x F0: total=  356.15 imb=   -8.95 cap= 158.4 [4.3s]
+  [fine] I2_regCVaR  x F0: total=  356.15 imb=   -8.95 cap= 158.4 [4.2s]
+  [fine] I0_DAM      x F1: total=  396.13 imb=  +31.03 cap= 158.4 [3.7s]
+  [fine] I3_perfect  x F1: total=  546.06 imb= +180.96 cap= 158.4 [3.8s]
+  [fine] I2_point    x F1: total=  381.84 imb=  +16.73 cap= 158.4 [121.1s]
+  [fine] I2_regEV    x F1: total=  385.06 imb=  +19.95 cap= 158.4 [255.5s]
+  [fine] I2_regCVaR  x F1: total=  394.09 imb=  +28.98 cap= 158.4 [288.1s]
+  [fine] I0_DAM      x F2: total=  416.93 imb=  +63.55 cap= 146.6 [4.7s]
+  [fine] I3_perfect  x F2: total=  649.67 imb= +310.75 cap= 132.2 [4.9s]
+  [fine] I2_point    x F2: total=  403.87 imb=  +42.89 cap= 154.2 [141.0s]
+  [fine] I2_regEV    x F2: total=  396.40 imb=  +43.05 cap= 146.6 [272.9s]
+  [fine] I2_regCVaR  x F2: total=  412.74 imb=  +59.05 cap= 146.9 [316.4s]
+grids done [1850.4s]
+
+Total 1901.1s

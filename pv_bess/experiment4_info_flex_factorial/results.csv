@@ -1,0 +1,13 @@
+info,info_label,flex,flex_label,total_eur_day,dam_eur_day,imbalance_eur_day,afrr_cap_eur_day,inday_value_eur_day,capture_of_perfect_at_F,mean_cap_up_kw,mean_cap_down_kw
+I0,none (DAM proxy),F0,balanced + strict reserve,356.15,206.74,-8.95,158.36,0.0,nan,186.5,159.0
+I1,provisional-at-lag (approx),F0,balanced + strict reserve,356.15,206.74,-8.95,158.36,0.0,nan,186.5,159.0
+I2,"I2-lite forecast (token-free, in-hand features)",F0,balanced + strict reserve,356.15,206.74,-8.95,158.36,0.0,nan,186.5,159.0
+I3,perfect,F0,balanced + strict reserve,356.15,206.74,-8.95,158.36,0.0,nan,186.5,159.0
+I0,none (DAM proxy),F1,"open, reserve deliverable",396.13,206.74,31.03,158.36,39.98,0.0,186.5,159.0
+I1,provisional-at-lag (approx),F1,"open, reserve deliverable",359.02,206.74,-6.09,158.36,2.87,-0.2475,186.5,159.0
+I2,"I2-lite forecast (token-free, in-hand features)",F1,"open, reserve deliverable",387.51,206.74,22.4,158.36,31.35,-0.0575,186.5,159.0
+I3,perfect,F1,"open, reserve deliverable",546.06,206.74,180.96,158.36,189.91,1.0,186.5,159.0
+I0,none (DAM proxy),F2,F1 + per-MTU reserve,416.93,206.74,63.55,146.63,60.78,0.0,174.5,145.8
+I1,provisional-at-lag (approx),F2,F1 + per-MTU reserve,379.12,206.74,25.48,146.89,22.96,-0.1625,174.9,142.0
+I2,"I2-lite forecast (token-free, in-hand features)",F2,F1 + per-MTU reserve,410.54,206.74,49.89,153.9,54.39,-0.0275,176.7,145.7
+I3,perfect,F2,F1 + per-MTU reserve,649.67,206.74,310.75,132.17,293.51,1.0,150.9,135.0

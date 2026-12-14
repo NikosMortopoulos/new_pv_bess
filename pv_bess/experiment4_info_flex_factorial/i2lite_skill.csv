@@ -1,0 +1,9 @@
+regime,method,MAE_eur_mwh,R2,KendallTau
+full_horizon,I2-lite (token-free),68.95,0.0614,0.275
+full_horizon,I1 lag-persistence,95.05,-0.8032,0.242
+full_horizon,Climatology (step-of-day),75.64,0.0418,0.1663
+full_horizon,I0 DAM-proxy,67.25,0.1616,0.2566
+near_term_le_30min,I2-lite (token-free),71.27,0.128,0.4057
+near_term_le_30min,I1 lag-persistence,77.0,-0.0851,0.4017
+near_term_le_30min,Climatology (step-of-day),95.23,0.002,0.1052
+near_term_le_30min,I0 DAM-proxy,85.54,0.1121,0.1266

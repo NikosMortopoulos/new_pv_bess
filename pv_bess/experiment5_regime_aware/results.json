@@ -1,0 +1,566 @@
+{
+  "meta": {
+    "task": "T1-Nominal",
+    "split": "test (Oct-Dec 2025)",
+    "n_days": 91,
+    "train": "Jan-Jul 2025",
+    "valid_calibration": "Aug-Sep 2025",
+    "seed": 0,
+    "soc_init": 0.5,
+    "i0xf0_corner_total_eur_day": 356.15,
+    "coarse_gates": [
+      0,
+      32,
+      64
+    ],
+    "fine_gates_step": 4,
+    "regime_thresholds_SI": {
+      "lo_tercile": -309.35,
+      "hi_tercile": -27.29
+    },
+    "regime_delta_spread": {
+      "LONG": -53.052,
+      "NEUTRAL": 4.48,
+      "SHORT": 80.87
+    },
+    "cvar_lambda": 0.5,
+    "cvar_alpha": 0.5,
+    "settlement": "single-price, Stage-1 clock (test all 15-min)",
+    "afrr": "capacity from ISP1 in objective; synthetic activation excluded",
+    "feature_coverage": 0.9998,
+    "n_features": 40
+  },
+  "A_skill": {
+    "gate_anchored_dispatch": {
+      "point_forecast_I2": {
+        "MAE": 70.17,
+        "R2": 0.0829,
+        "KendallTau": 0.2574
+      },
+      "DAM_proxy_I0": {
+        "MAE": 67.246,
+        "R2": 0.1616,
+        "KendallTau": 0.2566
+      },
+      "n": 8736
+    },
+    "native_T70_per_step": {
+      "point_forecast_I2": {
+        "MAE": 64.454,
+        "R2": 0.1386,
+        "KendallTau": 0.3609
+      },
+      "DAM_proxy_I0": {
+        "MAE": 67.246,
+        "R2": 0.1616,
+        "KendallTau": 0.2566
+      },
+      "n": 8736
+    },
+    "note": "gate_anchored = the price_hat the 8h-block dispatch actually sees (anchor broadcast across the block); native_T70 = each step forecast from its own >=75-min anchor (lead=0). Target = settled pi_IMB EUR/MWh."
+  },
+  "B2_conditional_price": {
+    "LONG": {
+      "n": 5376,
+      "share": 0.3333333333333333,
+      "price_mean": 54.26900711656762,
+      "price_std": 78.1941212536348,
+      "price_q10": 0.0,
+      "price_q50": 50.0,
+      "price_q90": 115.2333449830833,
+      "spread_mean": -53.05242889533714,
+      "spread_std": 84.78836865593372,
+      "spread_q10": -128.18,
+      "spread_q50": -59.33995561629987,
+      "spread_q90": 29.30061295856055
+    },
+    "NEUTRAL": {
+      "n": 5376,
+      "share": 0.3333333333333333,
+      "price_mean": 102.25796851001208,
+      "price_std": 96.75341405706455,
+      "price_q10": 0.01,
+      "price_q50": 94.88490793874738,
+      "price_q90": 191.92,
+      "spread_mean": 4.480327140964459,
+      "spread_std": 110.78022737716576,
+      "spread_q10": -93.62485455852831,
+      "spread_q50": -15.760000000000002,
+      "spread_q90": 121.01
+    },
+    "SHORT": {
+      "n": 5376,
+      "share": 0.3333333333333333,
+      "price_mean": 197.01829528612697,
+      "price_std": 181.75046381494872,
+      "price_q10": 80.03202631159047,
+      "price_q50": 172.76,
+      "price_q90": 254.69,
+      "spread_mean": 80.86982058374603,
+      "spread_std": 175.40341920737944,
+      "spread_q10": -33.34230773811468,
+      "spread_q50": 48.16,
+      "spread_q90": 152.28104659942255
+    }
+  },
+  "B4_economics": {
+    "coarse": {
+      "ceiling_F1": 189.91,
+      "ceiling_F2": 293.51,
+      "floor_F1": 39.98,
+      "floor_F2": 60.78,
+      "rows": [
+        {
+          "cadence": "coarse",
+          "flex": "F1",
+          "row": "I0_DAM",
+          "total_eur_day": 396.13,
+          "eur_day_above_corner": 39.98,
+          "capture_pct_of_ceiling": 0.2105,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 31.03,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "coarse",
+          "flex": "F1",
+          "row": "I2_point",
+          "total_eur_day": 377.47,
+          "eur_day_above_corner": 21.32,
+          "capture_pct_of_ceiling": 0.1123,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 12.37,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "coarse",
+          "flex": "F1",
+          "row": "I2_regEV",
+          "total_eur_day": 389.9,
+          "eur_day_above_corner": 33.75,
+          "capture_pct_of_ceiling": 0.1777,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 24.8,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "coarse",
+          "flex": "F1",
+          "row": "I2_regCVaR",
+          "total_eur_day": 393.94,
+          "eur_day_above_corner": 37.79,
+          "capture_pct_of_ceiling": 0.199,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 28.84,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "coarse",
+          "flex": "F1",
+          "row": "I3_perfect",
+          "total_eur_day": 546.06,
+          "eur_day_above_corner": 189.91,
+          "capture_pct_of_ceiling": 1.0,
+          "clears_DAM_floor": true,
+          "imbalance_eur_day": 180.96,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "coarse",
+          "flex": "F2",
+          "row": "I0_DAM",
+          "total_eur_day": 416.93,
+          "eur_day_above_corner": 60.78,
+          "capture_pct_of_ceiling": 0.2071,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 63.55,
+          "afrr_cap_eur_day": 146.63
+        },
+        {
+          "cadence": "coarse",
+          "flex": "F2",
+          "row": "I2_point",
+          "total_eur_day": 402.68,
+          "eur_day_above_corner": 46.52,
+          "capture_pct_of_ceiling": 0.1585,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 41.65,
+          "afrr_cap_eur_day": 154.28
+        },
+        {
+          "cadence": "coarse",
+          "flex": "F2",
+          "row": "I2_regEV",
+          "total_eur_day": 407.06,
+          "eur_day_above_corner": 50.91,
+          "capture_pct_of_ceiling": 0.1735,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 53.69,
+          "afrr_cap_eur_day": 146.63
+        },
+        {
+          "cadence": "coarse",
+          "flex": "F2",
+          "row": "I2_regCVaR",
+          "total_eur_day": 415.8,
+          "eur_day_above_corner": 59.64,
+          "capture_pct_of_ceiling": 0.2032,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 62.42,
+          "afrr_cap_eur_day": 146.64
+        },
+        {
+          "cadence": "coarse",
+          "flex": "F2",
+          "row": "I3_perfect",
+          "total_eur_day": 649.67,
+          "eur_day_above_corner": 293.51,
+          "capture_pct_of_ceiling": 1.0,
+          "clears_DAM_floor": true,
+          "imbalance_eur_day": 310.75,
+          "afrr_cap_eur_day": 132.17
+        }
+      ]
+    },
+    "fine": {
+      "ceiling_F1": 189.91,
+      "ceiling_F2": 293.51,
+      "floor_F1": 39.98,
+      "floor_F2": 60.78,
+      "rows": [
+        {
+          "cadence": "fine",
+          "flex": "F1",
+          "row": "I0_DAM",
+          "total_eur_day": 396.13,
+          "eur_day_above_corner": 39.98,
+          "capture_pct_of_ceiling": 0.2105,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 31.03,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "fine",
+          "flex": "F1",
+          "row": "I2_point",
+          "total_eur_day": 381.84,
+          "eur_day_above_corner": 25.68,
+          "capture_pct_of_ceiling": 0.1352,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 16.73,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "fine",
+          "flex": "F1",
+          "row": "I2_regEV",
+          "total_eur_day": 385.06,
+          "eur_day_above_corner": 28.9,
+          "capture_pct_of_ceiling": 0.1522,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 19.95,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "fine",
+          "flex": "F1",
+          "row": "I2_regCVaR",
+          "total_eur_day": 394.09,
+          "eur_day_above_corner": 37.94,
+          "capture_pct_of_ceiling": 0.1998,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 28.98,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "fine",
+          "flex": "F1",
+          "row": "I3_perfect",
+          "total_eur_day": 546.06,
+          "eur_day_above_corner": 189.91,
+          "capture_pct_of_ceiling": 1.0,
+          "clears_DAM_floor": true,
+          "imbalance_eur_day": 180.96,
+          "afrr_cap_eur_day": 158.36
+        },
+        {
+          "cadence": "fine",
+          "flex": "F2",
+          "row": "I0_DAM",
+          "total_eur_day": 416.93,
+          "eur_day_above_corner": 60.78,
+          "capture_pct_of_ceiling": 0.2071,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 63.55,
+          "afrr_cap_eur_day": 146.63
+        },
+        {
+          "cadence": "fine",
+          "flex": "F2",
+          "row": "I2_point",
+          "total_eur_day": 403.87,
+          "eur_day_above_corner": 47.72,
+          "capture_pct_of_ceiling": 0.1626,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 42.89,
+          "afrr_cap_eur_day": 154.23
+        },
+        {
+          "cadence": "fine",
+          "flex": "F2",
+          "row": "I2_regEV",
+          "total_eur_day": 396.4,
+          "eur_day_above_corner": 40.24,
+          "capture_pct_of_ceiling": 0.1371,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 43.05,
+          "afrr_cap_eur_day": 146.6
+        },
+        {
+          "cadence": "fine",
+          "flex": "F2",
+          "row": "I2_regCVaR",
+          "total_eur_day": 412.74,
+          "eur_day_above_corner": 56.59,
+          "capture_pct_of_ceiling": 0.1928,
+          "clears_DAM_floor": false,
+          "imbalance_eur_day": 59.05,
+          "afrr_cap_eur_day": 146.94
+        },
+        {
+          "cadence": "fine",
+          "flex": "F2",
+          "row": "I3_perfect",
+          "total_eur_day": 649.67,
+          "eur_day_above_corner": 293.51,
+          "capture_pct_of_ceiling": 1.0,
+          "clears_DAM_floor": true,
+          "imbalance_eur_day": 310.75,
+          "afrr_cap_eur_day": 132.17
+        }
+      ]
+    }
+  },
+  "C_evaluation": {
+    "n_samples": 8736,
+    "accuracy": 0.4404,
+    "confusion_matrix_rows_true_LONG_NEU_SHORT": [
+      [
+        1124,
+        199,
+        762
+      ],
+      [
+        955,
+        421,
+        1286
+      ],
+      [
+        1108,
+        579,
+        2302
+      ]
+    ],
+    "per_class": {
+      "LONG": {
+        "precision": 0.3527,
+        "recall": 0.5391,
+        "f1": 0.4264,
+        "support": 2085
+      },
+      "NEUTRAL": {
+        "precision": 0.3511,
+        "recall": 0.1582,
+        "f1": 0.2181,
+        "support": 2662
+      },
+      "SHORT": {
+        "precision": 0.5292,
+        "recall": 0.5771,
+        "f1": 0.5521,
+        "support": 3989
+      }
+    },
+    "calibration": {
+      "LONG": {
+        "brier": 0.183,
+        "ece": 0.0855,
+        "reliability": [
+          [
+            0.072,
+            0.116,
+            683
+          ],
+          [
+            0.143,
+            0.114,
+            1586
+          ],
+          [
+            0.236,
+            0.207,
+            2488
+          ],
+          [
+            0.357,
+            0.245,
+            1316
+          ],
+          [
+            0.444,
+            0.327,
+            963
+          ],
+          [
+            0.547,
+            0.359,
+            1013
+          ],
+          [
+            0.644,
+            0.442,
+            538
+          ],
+          [
+            0.739,
+            0.493,
+            136
+          ],
+          [
+            0.83,
+            0.364,
+            11
+          ],
+          [
+            0.908,
+            0.5,
+            2
+          ]
+        ]
+      },
+      "NEUTRAL": {
+        "brier": 0.2148,
+        "ece": 0.0459,
+        "reliability": [
+          [
+            0.054,
+            0.333,
+            3
+          ],
+          [
+            0.172,
+            0.231,
+            173
+          ],
+          [
+            0.265,
+            0.288,
+            2399
+          ],
+          [
+            0.342,
+            0.306,
+            4757
+          ],
+          [
+            0.43,
+            0.327,
+            1161
+          ],
+          [
+            0.531,
+            0.415,
+            193
+          ],
+          [
+            0.625,
+            0.167,
+            18
+          ],
+          [
+            0.766,
+            0.133,
+            15
+          ],
+          [
+            0.825,
+            0.588,
+            17
+          ]
+        ]
+      },
+      "SHORT": {
+        "brier": 0.2533,
+        "ece": 0.1112,
+        "reliability": [
+          [
+            0.07,
+            0.29,
+            472
+          ],
+          [
+            0.158,
+            0.321,
+            1553
+          ],
+          [
+            0.254,
+            0.401,
+            997
+          ],
+          [
+            0.353,
+            0.449,
+            2034
+          ],
+          [
+            0.446,
+            0.538,
+            2471
+          ],
+          [
+            0.538,
+            0.576,
+            962
+          ],
+          [
+            0.634,
+            0.623,
+            204
+          ],
+          [
+            0.729,
+            0.703,
+            37
+          ],
+          [
+            0.821,
+            0.4,
+            5
+          ],
+          [
+            0.947,
+            0.0,
+            1
+          ]
+        ]
+      }
+    },
+    "extreme_event": {
+      "tail_days_top10pct_abs_pi": 10,
+      "tail_days_top10pct_spread": 10,
+      "classifier_accuracy_on_tail_steps": 0.4979,
+      "tail_econ_eur_day_above_corner_F2_fine": {
+        "I0_DAM": 240.52,
+        "I2_point": 77.92,
+        "I2_regCVaR": 243.26,
+        "I3_perfect": 525.03
+      }
+    },
+    "decision_weighted_loss_eur_per_mwh": {
+      "mean_regret_vs_oracle": 38.464,
+      "mean_signed_gap_vs_oracle": 23.296,
+      "note": "per-MWh imbalance P&L of a unit open position taking the sign of the predicted regime's mean spread vs the SI-true regime's; regret = max(0, oracle - pred) weighted by realised |spread|."
+    }
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "baseline_40feat": {
+    "label": "baseline_40feat",
+    "n_features": 40,
+    "dropped": [],
+    "gate_anchored": {
+      "point": {
+        "MAE": 70.17,
+        "R2": 0.0829,
+        "KendallTau": 0.2574
+      },
+      "DAM": {
+        "MAE": 67.246,
+        "R2": 0.1616,
+        "KendallTau": 0.2566
+      }
+    },
+    "native_T70": {
+      "point": {
+        "MAE": 64.454,
+        "R2": 0.1386,
+        "KendallTau": 0.3609
+      },
+      "DAM": {
+        "MAE": 67.246,
+        "R2": 0.1616,
+        "KendallTau": 0.2566
+      }
+    },
+    "regime_accuracy": 0.4404
+  },
+  "drop_A_settled_price": {
+    "label": "drop_A_settled_price",
+    "n_features": 40,
+    "dropped": [
+      "a_imb",
+      "a_spread",
+      "a_imbtrail"
+    ],
+    "gate_anchored": {
+      "point": {
+        "MAE": 68.924,
+        "R2": 0.1092,
+        "KendallTau": 0.2898
+      },
+      "DAM": {
+        "MAE": 67.246,
+        "R2": 0.1616,
+        "KendallTau": 0.2566
+      }
+    },
+    "native_T70": {
+      "point": {
+        "MAE": 67.911,
+        "R2": 0.1195,
+        "KendallTau": 0.3238
+      },
+      "DAM": {
+        "MAE": 67.246,
+        "R2": 0.1616,
+        "KendallTau": 0.2566
+      }
+    },
+    "regime_accuracy": 0.4232
+  },
+  "drop_B_all_realised": {
+    "label": "drop_B_all_realised",
+    "n_features": 40,
+    "dropped": [
+      "a_SI",
+      "a_actUp",
+      "a_actDn",
+      "a_load",
+      "a_solar",
+      "a_wind",
+      "a_imb",
+      "a_spread",
+      "a_imbtrail"
+    ],
+    "gate_anchored": {
+      "point": {
+        "MAE": 71.017,
+        "R2": 0.059,
+        "KendallTau": 0.2472
+      },
+      "DAM": {
+        "MAE": 67.246,
+        "R2": 0.1616,
+        "KendallTau": 0.2566
+      }
+    },
+    "native_T70": {
+      "point": {
+        "MAE": 71.483,
+        "R2": 0.0622,
+        "KendallTau": 0.2463
+      },
+      "DAM": {
+        "MAE": 67.246,
+        "R2": 0.1616,
+        "KendallTau": 0.2566
+      }
+    },
+    "regime_accuracy": 0.3824
+  }
+}

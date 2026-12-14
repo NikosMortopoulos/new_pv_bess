@@ -1,0 +1,137 @@
+{
+  "meta": {
+    "task": "T1-Nominal",
+    "split": "test",
+    "n_days": 91,
+    "seed": 0,
+    "soc_init": 0.5,
+    "da_only_mean_profit_eur": 371.0377139301994,
+    "channel": "intraday_market_price_id",
+    "settlement": "rev1_id_leg"
+  },
+  "forecast_skill": {
+    "persist_price": {
+      "day_start_profile_MAE": 36.40025477498693,
+      "day_start_profile_tau": NaN,
+      "h1_MAE": 12.760827067669174,
+      "h1_R2": 0.8485518761105177,
+      "h4_MAE": 21.380199474438605,
+      "h4_R2": 0.6020009536557073,
+      "h16_MAE": 52.97832142857143,
+      "h16_R2": -0.7289048607538811
+    },
+    "persist_spread": {
+      "day_start_profile_MAE": 9.95664393642072,
+      "day_start_profile_tau": 0.7976979771359358,
+      "h1_MAE": 6.16277038750723,
+      "h1_R2": 0.9662110016182963,
+      "h4_MAE": 8.784853081700907,
+      "h4_R2": 0.9392862931111543,
+      "h16_MAE": 12.497123626373625,
+      "h16_R2": 0.8977191422450748
+    },
+    "climatology": {
+      "day_start_profile_MAE": 9.725159261621316,
+      "day_start_profile_tau": 0.7933455933033796,
+      "h1_MAE": 9.743207600044066,
+      "h1_R2": 0.9244047671195568,
+      "h4_MAE": 9.841288805656042,
+      "h4_R2": 0.9247569526424162,
+      "h16_MAE": 10.386479526425955,
+      "h16_R2": 0.9252719260677167
+    },
+    "learned_gbt": {
+      "day_start_profile_MAE": 9.824040288514087,
+      "day_start_profile_tau": 0.7941112349571127,
+      "h1_MAE": 6.2507182478629995,
+      "h1_R2": 0.9651562563771646,
+      "h4_MAE": 8.755763198334051,
+      "h4_R2": 0.940582293110368,
+      "h16_MAE": 12.251552191819533,
+      "h16_R2": 0.9053967144904922
+    },
+    "_meta": {
+      "realized_std": 55.05379932796087,
+      "spread_std": 15.240452190686067,
+      "horizons": [
+        1,
+        4,
+        16
+      ]
+    }
+  },
+  "per_f": {
+    "0.3": {
+      "f": 0.3,
+      "scale": 0.7,
+      "perfect_profit_eur": 411.16712139396657,
+      "floor_profit_eur": 342.8883606310384,
+      "ceiling_gain_eur": 68.27876076292819,
+      "perfect_dam_profit_eur": 405.32586729311214,
+      "dam_shape_capture_fraction": 0.914449910402798,
+      "spread_only_inday_value_eur": 5.841254100854428,
+      "policies": {
+        "clim": {
+          "profit_eur": 405.9943508226219,
+          "captured_eur": 63.105990191583544,
+          "capture_fraction": 0.9242404151225723
+        },
+        "persist": {
+          "profit_eur": 405.71857500789855,
+          "captured_eur": 62.83021437686017,
+          "capture_fraction": 0.9202014458788143
+        },
+        "learned": {
+          "profit_eur": 404.96859354708,
+          "captured_eur": 62.08023291604161,
+          "capture_fraction": 0.9092173352646428
+        }
+      }
+    },
+    "0.5": {
+      "f": 0.5,
+      "scale": 0.5,
+      "perfect_profit_eur": 435.43370379578545,
+      "floor_profit_eur": 322.4939753346921,
+      "ceiling_gain_eur": 112.93972846109335,
+      "perfect_dam_profit_eur": 427.2114079938728,
+      "dam_shape_capture_fraction": 0.927197489192254,
+      "spread_only_inday_value_eur": 8.22229580191265,
+      "policies": {
+        "clim": {
+          "profit_eur": 427.928266042134,
+          "captured_eur": 105.4342907074419,
+          "capture_fraction": 0.9335447512056221
+        },
+        "persist": {
+          "profit_eur": 425.1921883478011,
+          "captured_eur": 102.69821301310901,
+          "capture_fraction": 0.9093187526875236
+        },
+        "learned": {
+          "profit_eur": 425.2115248874961,
+          "captured_eur": 102.71754955280403,
+          "capture_fraction": 0.9094899638278238
+        }
+      }
+    }
+  },
+  "exp2_imbalance_channel": {
+    "0.3": {
+      "perfect_profit_eur": 492.7110408159676,
+      "floor_profit_eur": 346.1217396411887,
+      "ceiling_gain_eur": 146.58930117477888,
+      "learned_capture_fraction": 0.3255005581079163,
+      "learned_captured_eur": 47.71489934503995,
+      "climatology_capture_fraction": 0.3292931163900601
+    },
+    "0.5": {
+      "perfect_profit_eur": 559.8765649097726,
+      "floor_profit_eur": 325.7008121360203,
+      "ceiling_gain_eur": 234.17575277375227,
+      "learned_capture_fraction": 0.33979012524710844,
+      "learned_captured_eur": 79.57060836482918,
+      "climatology_capture_fraction": 0.3411637941684916
+    }
+  }
+}

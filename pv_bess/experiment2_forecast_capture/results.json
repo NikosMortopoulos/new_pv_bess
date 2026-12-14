@@ -1,0 +1,81 @@
+{
+  "meta": {
+    "task": "T1-Nominal",
+    "split": "test",
+    "n_days": 91,
+    "seed": 0,
+    "soc_init": 0.5,
+    "da_only_mean_profit_eur": 371.0377139301994,
+    "receding_vs_openloop_max_abs_diff_eur": 0.031243986519541522
+  },
+  "forecaster_skill": {
+    "persistence": {
+      "MAE": 92.28483402745469,
+      "RMSE": 151.43229670536954,
+      "R2": -0.527683043405802,
+      "n": 8736
+    },
+    "climatology": {
+      "MAE": 75.64497529838744,
+      "RMSE": 119.93013717725913,
+      "R2": 0.04180720537153515,
+      "n": 8736
+    },
+    "learned_gbt": {
+      "MAE": 73.15289813611082,
+      "RMSE": 120.32133747894407,
+      "R2": 0.03554594905315811,
+      "n": 8736
+    }
+  },
+  "per_f": {
+    "0.3": {
+      "f": 0.3,
+      "scale": 0.7,
+      "perfect_profit_eur": 492.7110408159676,
+      "floor_profit_eur": 346.1217396411887,
+      "ceiling_gain_eur": 146.58930117477888,
+      "forecasters": {
+        "persistence": {
+          "forecast_profit_eur": 349.31860058239806,
+          "captured_eur": 3.1968609412093656,
+          "capture_fraction": 0.021808282839125743
+        },
+        "climatology": {
+          "forecast_profit_eur": 394.39258745447273,
+          "captured_eur": 48.270847813284036,
+          "capture_fraction": 0.3292931163900601
+        },
+        "learned_gbt": {
+          "forecast_profit_eur": 393.83663898622865,
+          "captured_eur": 47.71489934503995,
+          "capture_fraction": 0.3255005581079163
+        }
+      }
+    },
+    "0.5": {
+      "f": 0.5,
+      "scale": 0.5,
+      "perfect_profit_eur": 559.8765649097726,
+      "floor_profit_eur": 325.7008121360203,
+      "ceiling_gain_eur": 234.17575277375227,
+      "forecasters": {
+        "persistence": {
+          "forecast_profit_eur": 350.23012003041,
+          "captured_eur": 24.52930789438966,
+          "capture_fraction": 0.10474742839019943
+        },
+        "climatology": {
+          "forecast_profit_eur": 405.5931004545763,
+          "captured_eur": 79.89228831855598,
+          "capture_fraction": 0.3411637941684916
+        },
+        "learned_gbt": {
+          "forecast_profit_eur": 405.2714205008495,
+          "captured_eur": 79.57060836482918,
+          "capture_fraction": 0.33979012524710844
+        }
+      }
+    }
+  }
+}

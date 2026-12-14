@@ -1,0 +1,19 @@
+train=168 valid=61 test=91 L=96 coverage=0.9998 n_feat=40
+empirical atoms built; spread_atoms:
+  LONG: spread_q=[-138.5 -103.9  -80.7  -59.3  -40.8  -21.9   59.9] price_q=[-50.    0.   19.2  50.   80.7  95.2 141.9]
+  NEUTRAL: spread_q=[-101.6  -65.   -32.3  -15.8    3.3   65.9  142.2] price_q=[  0.   38.7  82.7  94.9 106.2 139.7 199.1]
+  SHORT: spread_q=[-50.    1.3  29.6  48.2  67.8  91.7 204.6] price_q=[ 64.2 102.1 138.  172.8 192.4 211.1 297. ]
+old 3-mean deltas: {'LONG': -53.05, 'NEUTRAL': 4.48, 'SHORT': 80.87}
+  I0_DAM             x F1: mean_total=  396.13  [6.4s]
+  I3_perfect         x F1: mean_total=  546.06  [6.6s]
+  I2_point           x F1: mean_total=  377.47  [31.4s]
+  I2_regEV           x F1: mean_total=  389.90  [58.8s]
+  I2_regCVaR_mean    x F1: mean_total=  393.94  [59.9s]
+  I2_regCVaR_absEmp  x F1: mean_total=  320.22  [110.6s]
+  I2_regCVaR_sprEmp  x F1: mean_total=  391.51  [111.9s]
+  I0_DAM             x F2: mean_total=  416.93  [7.1s]
+  I3_perfect         x F2: mean_total=  649.67  [7.3s]
+  I2_point           x F2: mean_total=  402.68  [33.4s]
+  I2_regEV           x F2: mean_total=  407.06  [61.5s]
+  I2_regCVaR_mean    x F2: mean_total=  415.80  [68.8s]
+  I2_regCVaR_absEmp  x F2: mean_total=  336.19  [200.4s]

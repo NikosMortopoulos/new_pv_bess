@@ -1,0 +1,200 @@
+{
+  "study": "tier2.4_value_of_perfect_forecast",
+  "dataset": "real_greek_2025",
+  "protocol": "configs/journal.yaml (rev1, info_filter=true)",
+  "task": "T1-Nominal",
+  "split": "test",
+  "activation_seed": 0,
+  "soc_init": 0.5,
+  "test_days_total": 91,
+  "variants": {
+    "B0_baseline": {},
+    "V1_perfect_pv": {
+      "pv_forecast_error_scale": 0.0
+    },
+    "V2_perfect_dam": {
+      "da_price_info": "realised"
+    },
+    "V3_perfect_both": {
+      "pv_forecast_error_scale": 0.0,
+      "da_price_info": "realised"
+    }
+  },
+  "results": {
+    "da-only": {
+      "n_days": 91,
+      "subsampled": false,
+      "means_eur_per_day": {
+        "B0_baseline": 371.0244530640254,
+        "V1_perfect_pv": 372.40295987635164,
+        "V2_perfect_dam": 380.4934456338447,
+        "V3_perfect_both": 382.1929721577772
+      },
+      "component_means": {
+        "B0_baseline": {
+          "profit_eur": 371.0244530640254,
+          "dam_eur": 206.75190806291866,
+          "id_eur": 0.0,
+          "afrr_capacity_eur": 158.3616088864973,
+          "afrr_activation_eur": 1.275146527228083,
+          "imbalance_eur": 5.226895723714754,
+          "degradation_eur": 0.0,
+          "penalties_eur": 0.5911061363333396,
+          "n_days": 91
+        },
+        "V1_perfect_pv": {
+          "profit_eur": 372.40295987635164,
+          "dam_eur": 213.1167200339278,
+          "id_eur": 0.0,
+          "afrr_capacity_eur": 158.33023324135175,
+          "afrr_activation_eur": 0.9852291383049405,
+          "imbalance_eur": 0.566553004335766,
+          "degradation_eur": 0.0,
+          "penalties_eur": 0.595775541568668,
+          "n_days": 91
+        },
+        "V2_perfect_dam": {
+          "profit_eur": 380.4934456338447,
+          "dam_eur": 219.88550944625916,
+          "id_eur": 0.0,
+          "afrr_capacity_eur": 157.73646557791704,
+          "afrr_activation_eur": 2.966437648766518,
+          "imbalance_eur": 0.49682395857342876,
+          "degradation_eur": 0.0,
+          "penalties_eur": 0.5917909976714512,
+          "n_days": 91
+        },
+        "V3_perfect_both": {
+          "profit_eur": 382.1929721577772,
+          "dam_eur": 227.02916468485097,
+          "id_eur": 0.0,
+          "afrr_capacity_eur": 157.70736108262213,
+          "afrr_activation_eur": 3.070309622414241,
+          "imbalance_eur": -5.004073373843139,
+          "degradation_eur": 0.0,
+          "penalties_eur": 0.6097898582671166,
+          "n_days": 91
+        }
+      },
+      "uplift_vs_B0": {
+        "V1_perfect_pv": {
+          "eur_per_day": 1.3785068123262363,
+          "pct_of_B0": 0.3715406898230387
+        },
+        "V2_perfect_dam": {
+          "eur_per_day": 9.468992569819306,
+          "pct_of_B0": 2.5521208889661247
+        },
+        "V3_perfect_both": {
+          "eur_per_day": 11.168519093751797,
+          "pct_of_B0": 3.010184100136525
+        }
+      },
+      "wall_seconds": 15.0
+    },
+    "da-opt-mpc": {
+      "n_days": 91,
+      "subsampled": false,
+      "means_eur_per_day": {
+        "B0_baseline": 368.23883608394755,
+        "V1_perfect_pv": 367.94765213956293,
+        "V2_perfect_dam": 376.345663423062,
+        "V3_perfect_both": 377.585994841548
+      },
+      "component_means": {
+        "B0_baseline": {
+          "profit_eur": 368.23883608394755,
+          "dam_eur": 206.75623406999628,
+          "id_eur": 111.21562497483535,
+          "afrr_capacity_eur": 158.36160888151684,
+          "afrr_activation_eur": 1.2751465398196957,
+          "imbalance_eur": -108.97201865352342,
+          "degradation_eur": 0.0,
+          "penalties_eur": 0.3977597286972835,
+          "n_days": 91
+        },
+        "V1_perfect_pv": {
+          "profit_eur": 367.94765213956293,
+          "dam_eur": 213.1172493553602,
+          "id_eur": 104.25775343188192,
+          "afrr_capacity_eur": 158.3302332347396,
+          "afrr_activation_eur": 0.9852291932663968,
+          "imbalance_eur": -108.41167617440615,
+          "degradation_eur": 0.0,
+          "penalties_eur": 0.33113690127904905,
+          "n_days": 91
+        },
+        "V2_perfect_dam": {
+          "profit_eur": 376.345663423062,
+          "dam_eur": 219.88550882250468,
+          "id_eur": 103.39914264377012,
+          "afrr_capacity_eur": 157.73646559419416,
+          "afrr_activation_eur": 2.9664376464274973,
+          "imbalance_eur": -107.2643821459574,
+          "degradation_eur": 0.0,
+          "penalties_eur": 0.3775091378771196,
+          "n_days": 91
+        },
+        "V3_perfect_both": {
+          "profit_eur": 377.585994841548,
+          "dam_eur": 227.02916439586036,
+          "id_eur": 97.37526153011488,
+          "afrr_capacity_eur": 157.707361091616,
+          "afrr_activation_eur": 3.0703096181294645,
+          "imbalance_eur": -107.26739061162847,
+          "degradation_eur": 0.0,
+          "penalties_eur": 0.32871118254430454,
+          "n_days": 91
+        }
+      },
+      "uplift_vs_B0": {
+        "V1_perfect_pv": {
+          "eur_per_day": -0.29118394438461337,
+          "pct_of_B0": -0.07907475145240576
+        },
+        "V2_perfect_dam": {
+          "eur_per_day": 8.106827339114432,
+          "pct_of_B0": 2.2015134050842793
+        },
+        "V3_perfect_both": {
+          "eur_per_day": 9.347158757600425,
+          "pct_of_B0": 2.538341381100159
+        }
+      },
+      "wall_seconds": 314.7
+    }
+  },
+  "meta": {
+    "commit": "unknown",
+    "dirty": false,
+    "versions": {
+      "python": "3.12.10",
+      "pv_bess_gym": "2.1.0",
+      "numpy": "2.5.5",
+      "scipy": "1.18.1",
+      "pandas": "3.1.2",
+      "gymnasium": "1.4.0",
+      "cvxpy": "1.9.4",
+      "clarabel": "0.11.1",
+      "highspy": "unknown",
+      "pvlib": "0.16.1",
+      "stable_baselines3": null,
+      "torch": null,
+      "omnisafe": null,
+      "rliable": null
+    },
+    "solvers": {
+      "qp": "CLARABEL (via cvxpy)",
+      "milp": "HiGHS (via scipy.optimize.milp)"
+    },
+    "seed": [
+      0
+    ],
+    "created_utc": "2026-12-12T20:40:37Z",
+    "machine": {
+      "platform": "Windows-11-10.0.26300-SP0",
+      "processor": "Intel64 Family 6 Model 186 Stepping 2, GenuineIntel"
+    },
+    "wall_clock_seconds": 331.243492603302
+  }
+}

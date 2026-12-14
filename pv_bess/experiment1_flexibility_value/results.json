@@ -1,0 +1,71 @@
+{
+  "rows": [
+    {
+      "f": 0.0,
+      "scale": 1.0,
+      "n_days": 91,
+      "mean_dam_eur": 206.74384756693826,
+      "mean_imbalance_eur": 9.334612748618891,
+      "mean_afrr_eur": 159.63675542342583,
+      "mean_profit_eur": 375.7152157389829,
+      "mean_reserved_throughput_kwh": 0.0
+    },
+    {
+      "f": 0.1,
+      "scale": 0.9,
+      "n_days": 91,
+      "mean_dam_eur": 197.06042644392957,
+      "mean_imbalance_eur": 67.68740064048828,
+      "mean_afrr_eur": 159.63675542342583,
+      "mean_profit_eur": 424.38458250784373,
+      "mean_reserved_throughput_kwh": 611.5958807343711
+    },
+    {
+      "f": 0.2,
+      "scale": 0.8,
+      "n_days": 91,
+      "mean_dam_eur": 187.10256336014965,
+      "mean_imbalance_eur": 111.91037595152922,
+      "mean_afrr_eur": 159.63675542342583,
+      "mean_profit_eur": 458.6496947351046,
+      "mean_reserved_throughput_kwh": 1218.5084397955798
+    },
+    {
+      "f": 0.3,
+      "scale": 0.7,
+      "n_days": 91,
+      "mean_dam_eur": 177.00454741518212,
+      "mean_imbalance_eur": 156.06973797735964,
+      "mean_afrr_eur": 159.63675542342583,
+      "mean_profit_eur": 492.7110408159676,
+      "mean_reserved_throughput_kwh": 1821.0755910242606
+    },
+    {
+      "f": 0.4,
+      "scale": 0.6,
+      "n_days": 91,
+      "mean_dam_eur": 166.85341028953823,
+      "mean_imbalance_eur": 200.04867118392949,
+      "mean_afrr_eur": 159.63675542342583,
+      "mean_profit_eur": 526.5388368968935,
+      "mean_reserved_throughput_kwh": 2414.788945034219
+    },
+    {
+      "f": 0.5,
+      "scale": 0.5,
+      "n_days": 91,
+      "mean_dam_eur": 156.57706611832634,
+      "mean_imbalance_eur": 243.66274336802047,
+      "mean_afrr_eur": 159.63675542342583,
+      "mean_profit_eur": 559.8765649097726,
+      "mean_reserved_throughput_kwh": 2997.955453816688
+    }
+  ],
+  "anchors": {
+    "da_only_mean_profit_eur": 371.0377139301994,
+    "da_only_mean_imbalance_eur": 5.2403308140270894,
+    "f0_mean_profit_eur": 375.7152157389829,
+    "n_test_days": 91,
+    "discretionary_curtailment": true
+  }
+}
