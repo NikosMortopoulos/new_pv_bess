@@ -2,7 +2,8 @@ import unittest
 import numpy as np
 from pv_bess_gym.models.battery import BatteryConfig
 from pv_bess_gym.models.grid import GridConfig
-from run_native_mpc import solve_native_window
+from pv_bess_gym.envs.pv_bess_greece_env import UnifiedPVBESSGreeceEnv
+from run_native_mpc import solve_native_window, observed_activation_kw
 
 class NativeTests(unittest.TestCase):
     def setUp(self):
@@ -14,6 +15,12 @@ class NativeTests(unittest.TestCase):
         # turn positive PV into a controllable zero export.
         q=solve_native_window(self.b,self.g,.25,[150.],[-100.],95.,95.,0.,0.,0.,0,0.)
         self.assertAlmostEqual(q[0],0.,places=4)
+    def test_activation_matches_original_conversion(self):
+        # The static original method is usable without constructing the dataset.
+        obs=np.zeros(24)
+        for up,down,expected in [(0.5,0.25,30.),(20.,50.,-30.),(-12.,0.,12.),(150.,0.,100.)]:
+            obs[12],obs[13]=up,down
+            self.assertAlmostEqual(observed_activation_kw(UnifiedPVBESSGreeceEnv,obs,100.,80.),expected)
     def test_positive_price(self):
         q=solve_native_window(self.b,self.g,.25,[0.],[200.],50.,50.,0.,0.,0.,4,0.)
         self.assertGreater(q[0],0.)

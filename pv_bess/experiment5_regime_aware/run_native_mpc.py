@@ -29,6 +29,12 @@ BASELINES = ("da-only", "da-opt-rbc", "da-opt-rt-mpc", "da-opt-id-mpc", "da-opt-
 TERMINAL_PENALTY = .5  # EUR/kWh of forecast end-of-day deviation, not settled revenue
 
 
+def observed_activation_kw(env, physical, cu, cd):
+    """Reuse the plant's actual signal conversion (fraction or absolute kW)."""
+    return float(env._activation_from_signal(float(physical[12]), cu)
+                 - env._activation_from_signal(float(physical[13]), cd))
+
+
 def meter_constraints(pv, battery, export_cap, import_cap, rating):
     """Exact clipping at the PCC; no independent voluntary curtailment action."""
     n = len(pv)
@@ -133,7 +139,7 @@ class NativeEconomicAgent(DayAheadOnlyAgent):
         t, L = int(self.env.t), int(self.env.episode_len)
         physical = np.asarray(obs["physical"],float)
         cu,cd = self._d1_cap_up_kw,self._d1_cap_down_kw
-        a = float(np.clip(physical[12],0,1)*cu-np.clip(physical[13],0,1)*cd)
+        a = observed_activation_kw(self.env, physical, cu, cd)
         if t % GATE_STEP == 0:
             end = L if CASES[self.case] is None else min(L,t+CASES[self.case])
             n = end-t
@@ -252,12 +258,19 @@ def main():
                "delta_vs_da_only":float(diff.mean()),
                "mean_inventory_adjusted_eur":float(subset.inventory_adjusted_eur.mean()),
                "inventory_adjusted_delta":float(adj.mean()),
-               "paired_day_ci95":{str(k):paired_block_ci(diff,k) for k in (3,7,14) if k<=len(diff)}}
+               "paired_day_ci95":{str(k):paired_block_ci(diff,k) for k in (3,7,14) if k<=len(diff)},
+               "inventory_adjusted_paired_day_ci95":{str(k):paired_block_ci(adj,k) for k in (3,7,14) if k<=len(adj)}}
         for key in ("final_soc","throughput_kwh","shortfall_mwh","violation_kw_sum","decision_seconds_per_step","fallback_steps","solve_failures","guard_interventions","guard_infeasible","activation_requested_kwh","activation_delivered_kwh"):
             entry["mean_"+key]=float(subset[key].mean())
+        requested=float(subset.activation_requested_kwh.sum())
+        entry["activation_deliverability"]=float(subset.activation_delivered_kwh.sum()/requested) if requested>0 else None
         if name.startswith("native_") and name.endswith("_regime"):
             match=data[data.controller==name.replace("_regime","_DAM")].set_index(["day","activation_seed"])
-            entry["delta_vs_matched_DAM"]=float((subset.profit_eur-match.profit_eur).mean())
+            matched=(subset.profit_eur-match.profit_eur).groupby(level="day").mean().to_numpy()
+            matched_adj=(subset.inventory_adjusted_eur-match.inventory_adjusted_eur).groupby(level="day").mean().to_numpy()
+            entry["delta_vs_matched_DAM"]=float(matched.mean())
+            entry["adjusted_delta_vs_matched_DAM"]=float(matched_adj.mean())
+            entry["matched_DAM_paired_day_ci95"]={str(k):paired_block_ci(matched,k) for k in (3,7,14) if k<=len(matched)}
         summary.append(entry)
         print(f"{name:20s} EUR/day={entry['mean_profit_eur']:8.2f} delta={entry['delta_vs_da_only']:+7.2f} adjusted={entry['inventory_adjusted_delta']:+7.2f} SOC={entry['mean_final_soc']:.3f} failures={entry['mean_solve_failures']:.2f}",flush=True)
     out=ROOT/"outputs"/f"native_mpc_{args.split}_{args.case}_{'smoke' if args.smoke else 'full'}_s{len(seeds)}"
