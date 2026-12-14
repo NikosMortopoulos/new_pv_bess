@@ -1,8 +1,9 @@
-"""Approach A: profit-tuned static regime forecast blending, development only.
+"""Approach A: profit-tuned static regime forecast blending and frozen evaluation.
 
 A controlled perfect-PV, fixed-reserve diagnostic, not deployable dispatch.
 Uses the Stage 2 feature contract and exact directional MILP for the
-simplified plant. No original experiment outputs or test episodes are used.
+simplified plant. Default run uses development only. --frozen-test evaluates
+three prespecified weights without any test-period selection.
 """
 from __future__ import annotations
 
@@ -23,6 +24,20 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 WEIGHTS = (0., .25, .5, .75, 1., 1.25, 1.5)
 GATE_STEP = 32
+# Frozen after the development run reported 2026-12-14. Never select on test.
+FROZEN_WEIGHT = .75
+TEST_WEIGHTS = (0., FROZEN_WEIGHT, 1.)
+
+
+def paired_block_ci(delta, block, n_boot=10000, seed=0):
+    """Circular block bootstrap over ordered matched episode differences."""
+    x = np.asarray(delta, float)
+    if x.ndim != 1 or not np.isfinite(x).all() or not 1 <= block <= len(x):
+        raise ValueError("Invalid daily differences or block length")
+    rng = np.random.default_rng(seed)
+    starts = rng.integers(0, len(x), size=(n_boot, int(np.ceil(len(x)/block))))
+    idx = ((starts[..., None] + np.arange(block)) % len(x)).reshape(n_boot, -1)[:, :len(x)]
+    return np.quantile(x[idx].mean(axis=1), [.025, .975]).tolist()
 
 
 def blend(dam, forecast, weight):
@@ -130,7 +145,9 @@ def fit_regime(fs, train, calibration, start):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke", action="store_true", help="First two eligible development days only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--smoke", action="store_true", help="First two eligible development days only")
+    mode.add_argument("--frozen-test", action="store_true", help="Evaluate only fixed weights 0, .75, 1 on Oct-Dec; never retune")
     parser.add_argument("--xlsx", type=Path, default=ROOT/"data/manakidis/System_Imbalance_Forecasting_Sensitivity_Analysis_Data_2025.xlsx")
     args = parser.parse_args()
     from pv_bess_gym.benchmark.tasks import make_task_env, load_protocol, split_days
@@ -143,7 +160,7 @@ def main():
     train0 = sorted(split_days(env,"train",proto))
     dev0 = sorted(split_days(env,"validation",proto))
     # July (excluding protocol-held-out days) is calibration; Aug-Sep
-    # development is not used in training or calibration. Test never loaded.
+    # development is not used in training or calibration.
     july = [d for d in train0 if env._ts[start(d)].month == 7]
     earlier = [d for d in train0 if env._ts[start(d)].month < 7]
     if not july or not earlier or not dev0:
@@ -160,14 +177,20 @@ def main():
         dev = dev[:2]
     if not train or not cal or not dev:
         raise ValueError("No eligible days after label-publication purging")
-    print(f"Train={len(train)} calibration={len(cal)} development={len(dev)} smoke={args.smoke}",flush=True)
+    eval_days = sorted(split_days(env,"test",proto)) if args.frozen_test else dev
+    weights = TEST_WEIGHTS if args.frozen_test else WEIGHTS
+    if not eval_days:
+        raise ValueError("No evaluation days")
+    if args.frozen_test and max(dev) >= min(eval_days):
+        raise ValueError("Development and evaluation periods overlap")
+    print(f"Train={len(train)} calibration={len(cal)} evaluation={len(eval_days)} frozen_test={args.frozen_test} smoke={args.smoke}",flush=True)
     clf,delta = fit_regime(fs,train,cal,start)
     p = H.phys(env)
     e_init = float(proto["episode"]["soc_init"])*p["e_max_kwh"]
-    totals = {w:[] for w in WEIGHTS}
-    throughput = {w:[] for w in WEIGHTS}
+    totals = {w:[] for w in weights}
+    throughput = {w:[] for w in weights}
     days = []
-    for day in dev:
+    for day in eval_days:
         obs,_ = env.reset(options={"day":int(day),"soc_init":float(proto["episode"]["soc_init"]),"activation_seed":0})
         plan = H.build_scaled_plan(env,obs,1.)
         s = start(day); L=fs.L; gi=np.arange(s,s+L)
@@ -188,7 +211,7 @@ def main():
             forecast[:end-g] += clf.predict_proba(X[:end-g]) @ delta
             blocks.append((g,end,visible,forecast))
         const=p["dt"]/1000*(dam@schedule+np.sum(env._cup[gi]*cu+env._cdn[gi]*cd))
-        for w in WEIGHTS:
+        for w in weights:
             m=np.empty(L); q=np.empty(L); e=e_init
             for g,end,visible,forecast in blocks:
                 price=interval_average(blend(visible,forecast,w),sizes[g:])
@@ -201,23 +224,39 @@ def main():
             totals[w].append(profit)
             throughput[w].append(float(p["dt"]*np.abs(q).sum()))
         days.append(str(env._ts[s].date()))
-        print(f"{days[-1]}: " + " ".join(f"{w:g}:{totals[w][-1]:.2f}" for w in WEIGHTS),flush=True)
-    means={w:float(np.mean(totals[w])) for w in WEIGHTS}
-    best=max(WEIGHTS,key=lambda w:(means[w],-w))
-    result={"diagnostic":"perfect PV, fixed reserve, no activation, equal terminal energy; development only",
+        print(f"{days[-1]}: " + " ".join(f"{w:g}:{totals[w][-1]:.2f}" for w in weights),flush=True)
+    means={w:float(np.mean(totals[w])) for w in weights}
+    best=FROZEN_WEIGHT if args.frozen_test else max(weights,key=lambda w:(means[w],-w))
+    result={"diagnostic":"perfect PV, fixed reserve, no activation, equal terminal energy",
+        "evaluation_split":"test previously examined in other experiments" if args.frozen_test else "development",
+        "frozen_test":args.frozen_test,
         "smoke":args.smoke,"train_days":len(train),"calibration_days":len(cal),
-        "development_dates":days,"label_delay_days":14,"national_delay_minutes":120,
+        "evaluation_dates":days,"development_dates":[str(env._ts[start(d)].date()) for d in dev],"label_delay_days":14,"national_delay_minutes":120,
         "forecast_horizon_minutes":70,"cadence_slots":GATE_STEP,"best_weight_development":best,
         "rows":[{"weight":w,"mean_eur_day":means[w],"delta_vs_DAM":means[w]-means[0.],
                  "mean_throughput_kwh_day":float(np.mean(throughput[w])),
-                 "daily_profit_eur":totals[w]} for w in WEIGHTS]}
-    out=ROOT/"outputs"/("exp5_blend_smoke.json" if args.smoke else "exp5_blend_development.json")
+                 "daily_profit_eur":totals[w]} for w in weights]}
+    if args.frozen_test:
+        result["paired_comparisons"] = {}
+        for name, a, b in (("tuned_vs_DAM", FROZEN_WEIGHT, 0.), ("tuned_vs_unadjusted", FROZEN_WEIGHT, 1.)):
+            diff = np.asarray(totals[a]) - np.asarray(totals[b])
+            result["paired_comparisons"][name] = {
+                "mean_delta_eur_day":float(diff.mean()),
+                "positive_day_fraction":float(np.mean(diff > 1e-6)),
+                "block_ci95_eur_day":{str(k):paired_block_ci(diff,k) for k in (3,7,14) if k <= len(diff)},
+            }
+    out=ROOT/"outputs"/("exp5_blend_frozen_test.json" if args.frozen_test else "exp5_blend_smoke.json" if args.smoke else "exp5_blend_development.json")
     out.parent.mkdir(parents=True,exist_ok=True)
     out.write_text(json.dumps(result,indent=2,allow_nan=False),encoding="utf-8")
-    print("Development results (not test performance):")
+    print("Frozen test results (no retuning):" if args.frozen_test else "Development results (not test performance):")
     for row in result["rows"]:
         print(f"w={row['weight']:4.2f} avg={row['mean_eur_day']:8.2f} delta={row['delta_vs_DAM']:+7.2f}")
-    print(f"Best development weight={best}; saved {out}")
+    if args.frozen_test:
+        for name, comparison in result["paired_comparisons"].items():
+            print(name, json.dumps(comparison))
+        print(f"Frozen development weight={best}; saved {out}")
+    else:
+        print(f"Best development weight={best}; saved {out}")
 
 
 if __name__=="__main__":
