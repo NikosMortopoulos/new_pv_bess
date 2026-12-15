@@ -191,8 +191,8 @@ def main():
     # Keep fixed energy price identical in smoke and full runs (full eligible train).
     reftrain=eligible_days(fs,earlier,start,fs.decision_time(start(july[0]),0),14*1440)
     ix=np.concatenate([np.arange(start(d),start(d)+fs.L) for d in reftrain])
-    b,g=env.plant.battery,env.plant.grid
-    value=float(np.nanmedian(fs.dam[ix])*b.eta_nom*(1-g.loss_frac)/1000)
+    battery_cfg,grid_cfg=env.plant.battery,env.plant.grid
+    value=float(np.nanmedian(fs.dam[ix])*battery_cfg.eta_nom*(1-grid_cfg.loss_frac)/1000)
     soc=float(proto["episode"]["soc_init"])
     out=ROOT/"outputs"/f"stage1_value_{'smoke' if args.smoke else 'development'}_r{args.rollouts}"
     out.mkdir(parents=True,exist_ok=True)
@@ -214,10 +214,10 @@ def main():
             raise RuntimeError("Cached data settings mismatch; recollect")
         with np.load(out/"data.npz",allow_pickle=False) as data:
             X,y,V,v=data["X"],data["y"],data["V"],data["v"]
-    for label,a,b in (("train",X,y),("development",V,v)):
-        if a.ndim!=2 or b.shape!=(len(a),) or not np.isfinite(a).all() or not np.isfinite(b).all():
+    for label,features,targets in (("train",X,y),("development",V,v)):
+        if features.ndim!=2 or targets.shape!=(len(features),) or not np.isfinite(features).all() or not np.isfinite(targets).all():
             raise RuntimeError(f"Invalid {label} dataset")
-        print(f"{label} target range EUR: [{b.min():.2f}, {b.max():.2f}]; rows={len(b)}",flush=True)
+        print(f"{label} target range EUR: [{targets.min():.2f}, {targets.max():.2f}]; rows={len(targets)}",flush=True)
     # Diagnostic only: quantify extrapolation using the previous scaling rule.
     std=X.std(axis=0); scale=np.where(std>0,std,1.)
     with np.errstate(over="ignore",invalid="ignore"):
@@ -252,7 +252,7 @@ def main():
             agent=NativeEconomicAgent(*common) if name=="fixed" else LearnedAgent(*common,model=models[name])
             row=run_episode(env,agent,day,SEED,soc)
             row.update(controller=f"{case}_{name}",case=case,estimator=name,
-                inventory_adjusted_eur=float(row["profit_eur"]+value*b.e_max_kwh*(row["final_soc"]-soc)),
+                inventory_adjusted_eur=float(row["profit_eur"]+value*battery_cfg.e_max_kwh*(row["final_soc"]-soc)),
                 solve_failures=agent.solve_failures,fallback_steps=agent.fallback_steps,
                 guard_interventions=agent.guard_interventions,guard_infeasible=agent.guard_infeasible)
             rows.append(row); daily[row["controller"]]=row["profit_eur"]
