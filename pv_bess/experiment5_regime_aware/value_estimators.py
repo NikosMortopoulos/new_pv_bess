@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.optimize import lsq_linear
 from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import Ridge
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.ensemble import HistGradientBoostingRegressor
 from sklearn.neural_network import MLPRegressor
 from sklearn.compose import TransformedTargetRegressor
@@ -18,6 +18,37 @@ from sklearn.pipeline import make_pipeline
 
 METHODS = ("linear","pwl","concave","hgb","mlp")
 HINGES = np.array([.20,.35,.50,.65,.80])
+
+
+class StableContextScaler(BaseEstimator, TransformerMixin):
+    """Bounded train-only standardization for dimensionless features.
+
+    A near-constant training feature carries little identifiable information.
+    The minimum scale prevents amplifying solver noise; unseen variation in
+    effectively constant columns is suppressed rather than extrapolated.
+    """
+    def __init__(self, min_scale=.05, constant_tol=1e-5, clip=5.):
+        self.min_scale=min_scale
+        self.constant_tol=constant_tol
+        self.clip=clip
+
+    def fit(self,X,y=None):
+        X=np.asarray(X,float)
+        if X.ndim!=2 or not np.isfinite(X).all():
+            raise ValueError("Nonfinite or invalid training features")
+        self.mean_=X.mean(axis=0)
+        self.std_=X.std(axis=0)
+        self.constant_=np.ptp(X,axis=0)<=self.constant_tol
+        self.scale_=np.maximum(self.std_,self.min_scale)
+        return self
+
+    def transform(self,X):
+        X=np.asarray(X,float)
+        if X.ndim!=2 or X.shape[1]!=len(self.mean_) or not np.isfinite(X).all():
+            raise ValueError("Nonfinite or invalid inference features")
+        Z=np.clip((X-self.mean_)/self.scale_,-self.clip,self.clip)
+        Z[:,self.constant_]=0.
+        return Z
 
 
 class LinearSpline:
@@ -36,7 +67,7 @@ class LinearSpline:
         return np.hstack(blocks)
 
     def fit(self,X,y):
-        self.scaler=StandardScaler().fit(X[:,1:])
+        self.scaler=StableContextScaler().fit(X[:,1:])
         A=self.design(X)
         # Ridge regularization without penalizing the intercept.
         penalty=np.sqrt(self.alpha)*np.eye(A.shape[1])
@@ -68,7 +99,7 @@ def fit_one(name,X,y):
     elif name=="mlp":
         # No random validation split across temporally overlapping rows.
         model=TransformedTargetRegressor(
-            regressor=make_pipeline(StandardScaler(),MLPRegressor(
+            regressor=make_pipeline(StableContextScaler(),MLPRegressor(
                 hidden_layer_sizes=(64,32),alpha=.01,learning_rate_init=.001,
                 max_iter=300,early_stopping=False,random_state=0)),
             transformer=StandardScaler())

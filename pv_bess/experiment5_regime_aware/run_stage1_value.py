@@ -214,13 +214,32 @@ def main():
             raise RuntimeError("Cached data settings mismatch; recollect")
         with np.load(out/"data.npz",allow_pickle=False) as data:
             X,y,V,v=data["X"],data["y"],data["V"],data["v"]
+    for label,a,b in (("train",X,y),("development",V,v)):
+        if a.ndim!=2 or b.shape!=(len(a),) or not np.isfinite(a).all() or not np.isfinite(b).all():
+            raise RuntimeError(f"Invalid {label} dataset")
+        print(f"{label} target range EUR: [{b.min():.2f}, {b.max():.2f}]; rows={len(b)}",flush=True)
+    # Diagnostic only: quantify extrapolation using the previous scaling rule.
+    std=X.std(axis=0); scale=np.where(std>0,std,1.)
+    with np.errstate(over="ignore",invalid="ignore"):
+        old_z=np.max(np.abs((V-X.mean(axis=0))/scale),axis=0)
+    worst=np.argsort(old_z)[-5:][::-1]
+    diagnostic=[{"column":int(i),"train_std":float(std[i]),"old_max_abs_z":float(old_z[i])} for i in worst]
+    print(f"Largest old-scaling development shifts: {diagnostic}",flush=True)
+    print(f"Training near-constant columns: {np.flatnonzero(np.ptp(X,axis=0)<=1e-5).tolist()}",flush=True)
     print(f"Fitting {len(METHODS)} estimators with {args.jobs} parallel workers",flush=True)
     with parallel_config(backend="loky",inner_max_num_threads=1):
         models=dict(Parallel(n_jobs=args.jobs)(delayed(fit_one)(name,X,y) for name in METHODS))
     joblib.dump(models,out/"models.joblib")
     accuracy={}
     for name,model in models.items():
-        error=np.asarray(model.predict(V))-v
+        pred=np.asarray(model.predict(V),float)
+        if pred.shape!=v.shape or not np.isfinite(pred).all():
+            raise RuntimeError(f"{name}: nonfinite or invalid predictions")
+        # Fail fast before dispatch if predictions are grossly out of scale.
+        limit=100*max(1.,float(np.max(np.abs(y))))
+        if np.max(np.abs(pred))>limit:
+            raise RuntimeError(f"{name}: prediction magnitude exceeds sanity limit {limit:.2f} EUR")
+        error=pred-v
         accuracy[name]={"MAE_eur":float(np.abs(error).mean()),"RMSE_eur":float(np.sqrt(np.mean(error**2)))}
         print(name,accuracy[name],flush=True)
     rows=[]
@@ -254,7 +273,7 @@ def main():
         e["reserve_deliverability"]=float(sub.activation_delivered_kwh.sum()/req) if req else None
         summary.append(e)
         print(f"{name:12s} {e['mean_profit_eur']:8.2f} delta={e['delta_vs_fixed']:+7.2f} adjusted={e['adjusted_delta_vs_fixed']:+7.2f} SOC={e['mean_final_soc']:.3f} failures={e['mean_solve_failures']:.2f}",flush=True)
-    (out/"summary.json").write_text(json.dumps({"meta":meta,"value_prediction":accuracy,"rows":summary},indent=2,allow_nan=False),encoding="utf-8")
+    (out/"summary.json").write_text(json.dumps({"meta":meta,"value_prediction":accuracy,"scaling_diagnostics":diagnostic,"rows":summary},indent=2,allow_nan=False),encoding="utf-8")
     print(f"Saved {out}",flush=True)
 
 

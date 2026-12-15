@@ -1,7 +1,7 @@
 import unittest
 import numpy as np
 import cvxpy as cp
-from value_estimators import fit_one,value_curve
+from value_estimators import fit_one,value_curve,StableContextScaler
 from run_native_mpc import terminal_pwl
 from types import SimpleNamespace
 from run_stage1_value import continuation_targets, context_at_gate
@@ -18,6 +18,22 @@ class ValueTests(unittest.TestCase):
         self.assertAlmostEqual(z[8],np.mean(np.arange(88.,96.))/100.)
         self.assertAlmostEqual(z[9],.88)
         self.assertAlmostEqual(z[10],.95)
+    def test_near_constant_scaling(self):
+        X=np.array([[.5,0.,.1],[.5+1e-10,.002,.2],[.5-1e-10,.001,.3]])
+        scaler=StableContextScaler().fit(X)
+        Z=scaler.transform(np.array([[.8,100.,100.]]))
+        self.assertEqual(Z[0,0],0.)
+        self.assertTrue(np.all(np.abs(Z)<=5.))
+    def test_small_variance_shift_is_finite(self):
+        rng=np.random.default_rng(42)
+        X=np.column_stack([rng.uniform(.1,.9,200),.5+rng.normal(0,1e-10,200),rng.uniform(size=200)])
+        y=30*X[:,0]+4*X[:,2]
+        V=X[:10].copy(); V[:,1]=.9
+        for name in ("linear","pwl","concave","mlp"):
+            _,model=fit_one(name,X,y)
+            pred=model.predict(V)
+            self.assertTrue(np.isfinite(pred).all())
+            self.assertLess(float(np.max(np.abs(pred))),300.)
     def test_return_indexing(self):
         np.testing.assert_allclose(continuation_targets([1,2,3],49,50),[5.5,4.5,2.5,-.5])
     def test_concavity(self):
