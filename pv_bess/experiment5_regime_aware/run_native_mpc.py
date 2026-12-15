@@ -52,8 +52,24 @@ def meter_constraints(pv, battery, export_cap, import_cap, rating):
     return ex, im, cons
 
 
+def terminal_pwl(energy, knots, values):
+    """Exact graph of a one-dimensional piecewise-linear continuation value."""
+    knots, values = np.asarray(knots,float), np.asarray(values,float)
+    if (knots.ndim != 1 or len(knots)<2 or values.shape!=knots.shape
+            or not np.isfinite(knots).all() or not np.isfinite(values).all()
+            or np.any(np.diff(knots)<=0)):
+        raise ValueError("Invalid terminal value curve")
+    w = cp.Variable(len(knots),nonneg=True)
+    z = cp.Variable(len(knots)-1,boolean=True)
+    constraints = [cp.sum(w)==1, cp.sum(z)==1, energy==knots@w,
+                   w[0]<=z[0], w[-1]<=z[-1]]
+    if len(knots)>2:
+        constraints += [w[1:-1]<=z[:-1]+z[1:]]
+    return (values-values[len(values)//2])@w, constraints
+
+
 def solve_native_window(bat, grid, dt, pv, price, e0, target, cu, cd,
-                        activation_now, remaining, value):
+                        activation_now, remaining, value, terminal_curve=None):
     """MILP prediction model. Base power is the only executed control variable.
 
     Nominal efficiency; auxiliary drain and directional taper modelled.
@@ -104,7 +120,12 @@ def solve_native_window(bat, grid, dt, pv, price, e0, target, cu, cd,
     cons += [e[-1]+slack[0]>=lower, e[-1]-slack[1]<=upper]
     obj = dt/1000*(price@meter) - TERMINAL_PENALTY*cp.sum(slack)
     if remaining:
-        obj += value*e[-1]
+        if terminal_curve is None:
+            obj += value*e[-1]
+        else:
+            continuation, cc = terminal_pwl(e[-1], *terminal_curve)
+            cons += cc
+            obj += continuation
     if bat.deg_eur_per_kwh_throughput:
         obj -= bat.deg_eur_per_kwh_throughput*dt*cp.norm1(actual)
     prob=cp.Problem(cp.Maximize(obj),cons)
@@ -134,6 +155,9 @@ class NativeEconomicAgent(DayAheadOnlyAgent):
         self.guard_interventions = 0
         self.guard_infeasible = 0
 
+    def _terminal_curve(self, obs, end):
+        return None
+
     def _rbc_realtime_dispatch_kw(self, obs):
         # DayAheadOnlyAgent.act has already constructed the original D-1 plan.
         t, L = int(self.env.t), int(self.env.episode_len)
@@ -153,7 +177,8 @@ class NativeEconomicAgent(DayAheadOnlyAgent):
             try:
                 self.plan = solve_native_window(
                     self.battery_cfg,self.grid_cfg,self.dt_hours,pv,price,physical[1],
-                    self.soc_target*self.battery_cfg.e_max_kwh,cu,cd,a,L-end,self.value)
+                    self.soc_target*self.battery_cfg.e_max_kwh,cu,cd,a,L-end,self.value,
+                    terminal_curve=self._terminal_curve(obs,end) if end<L else None)
                 self.plan_gate=t
             except (RuntimeError,cp.error.SolverError):
                 self.solve_failures += 1
