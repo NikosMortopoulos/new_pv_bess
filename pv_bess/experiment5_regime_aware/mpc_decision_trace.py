@@ -84,9 +84,16 @@ def at(x, i):
     return None if x is None or i >= len(x) else x[i]
 
 
-def tables(decisions, key, timestamps):
-    """Normalize each decision into joinable tables; no realized future input."""
-    gates, horizon, trades, curves, scenarios = [], [], [], [], []
+def tables(decisions, key, timestamps, executed_steps=None):
+    """Normalize decisions, optionally joining outcomes AFTER the episode."""
+    gates, horizon, trades, curves, scenarios, variables, contexts = [], [], [], [], [], [], []
+    actual = {} if executed_steps is None else dict(enumerate(executed_steps))
+    if executed_steps is not None and len(executed_steps)!=len(timestamps):
+        raise ValueError("Execution/forecast slot count mismatch")
+    actual_columns=("pv_kw","pv_fcst_kw","price_imb_eur_mwh","price_id_eur_mwh",
+                    "p_batt_base_kw","p_batt_req_kw","p_batt_real_kw","soc","metered_kw",
+                    "imbalance_kwh","id_adjustment_kw","scheduled_position_kw","act_up_kw",
+                    "act_down_kw","reward","dam_eur","id_eur","imbalance_eur","penalties_eur")
     def stamp(t):
         if 0 <= t < len(timestamps):
             return str(timestamps[t])
@@ -102,6 +109,16 @@ def tables(decisions, key, timestamps):
             if d.get(a) is not None:
                 gate[a+"_json"] = json.dumps(d[a], default=json_value)
         gates.append(gate)
+        for v in d.get("primal_variables",[]):
+            if v.get("value") is None: continue
+            array=np.asarray(v["value"])
+            for index in np.ndindex(array.shape):
+                variables.append(dict(k,variable_name=v["name"],
+                    variable_shape="x".join(map(str,array.shape)),variable_index=",".join(map(str,index)),
+                    value=float(array[index])))
+        if d.get("terminal_context") is not None:
+            for index,v in enumerate(d["terminal_context"]):
+                contexts.append(dict(k,feature_index=index,value=float(v)))
         for j, (pv, price) in enumerate(zip(d["scenario_pv_kw"], d["scenario_imb_price_eur_mwh"])):
             for i in range(end-t):
                 probs = at(d.get("regime_probabilities"), i)
@@ -129,6 +146,10 @@ def tables(decisions, key, timestamps):
                     predicted_imbalance_kw=None if im is None else im[j,i],
                     predicted_imbalance_eur=None if im is None else d["dt_h"]/1000*price[i]*im[j,i],
                     selected_plan_kw=at(d.get("selected_plan_kw"),i)))
+                # Outcomes are joined in export, never in the agent or solver.
+                if executed_steps is not None:
+                    observed=actual.get(t+i,{})
+                    horizon[-1].update({"actual_"+col:observed.get(col) for col in actual_columns})
             scenarios.append(dict(k,scenario=j,scenario_weight=1/len(d["scenario_pv_kw"]),
                 imbalance_eur=at(d.get("scenario_imbalance_eur"),j),
                 return_eur=at(d.get("scenario_return_eur"),j),
@@ -152,20 +173,31 @@ def tables(decisions, key, timestamps):
                     delivery_margin_kwh=None if error is None or eps is None else eps-abs(error),
                     delivery_constraint_enforced=bool(d["delivery_constraints"] and z is not None and z>.5
                                                      and flags is not None and flags[j]<.5)))
+                if executed_steps is not None:
+                    observed=[actual.get(i,{}) for i in range(start,stop)]
+                    errs=[v.get("imbalance_kwh") for v in observed]
+                    trades[-1]["realized_block_imbalance_kwh"]=None if any(v is None for v in errs) else float(sum(errs))
+                    # Future proposals are hypothetical, not executed orders.
+                    trades[-1]["realized_delivery_id_kw"]=observed[0].get("id_adjustment_kw") if observed else None
         if d["terminal_curve"] is not None:
             knots, vals=d["terminal_curve"]
             for i,(energy,v) in enumerate(zip(knots,vals)):
                 curves.append(dict(k,knot=i,energy_kwh=energy,curve_value_eur=v,
                                    centered_value_eur=v-vals[len(vals)//2]))
-    return {"gates":gates,"horizon":horizon,"trades":trades,"terminal_curve":curves,"scenarios":scenarios}
+    return {"gates":gates,"horizon":horizon,"trades":trades,"terminal_curve":curves,
+            "scenarios":scenarios,"variables":variables,"terminal_context":contexts}
 
 
-def write_episode(directory, decisions, key, timestamps):
+def write_episode(directory, decisions, key, timestamps, executed_steps=None):
     directory=Path(directory)
     directory.mkdir(parents=True,exist_ok=True)
-    for name, rows in tables(decisions,key,timestamps).items():
+    for name, rows in tables(decisions,key,timestamps,executed_steps).items():
         df=pd.DataFrame(rows)
         if df.empty:
             # Empty files still have a parseable header.
-            df=pd.DataFrame(columns=[*key,"gate_t","gate_timestamp"])
+            columns={"variables":["variable_name","variable_shape","variable_index","value"],
+                     "terminal_context":["feature_index","value"],
+                     "terminal_curve":["knot","energy_kwh","curve_value_eur","centered_value_eur"],
+                     "trades":["scenario","trade_index","trade_gate_t","proposed_trade_kw","submitted_trade_kw"]}
+            df=pd.DataFrame(columns=[*key,"gate_t","gate_timestamp",*columns.get(name,[])])
         df.to_csv(directory/(name+".csv"),index=False)
