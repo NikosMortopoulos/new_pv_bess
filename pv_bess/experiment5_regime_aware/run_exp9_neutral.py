@@ -24,6 +24,7 @@ from run_exp7_hedging import lower_cvar
 from run_exp8_joint import (RiskAgent,price_pv_library,cache_day,select_days,
                             collect_value_episode,H,S,EPS_KWH,MISSES,RISK,BASELINES)
 from value_estimators import fit_one
+from mpc_decision_trace import write_episode
 
 ROOT=Path(__file__).resolve().parents[1]
 # Point vs scenario: same objective and solver. Delivery constraint only
@@ -156,14 +157,18 @@ def load_value(path,meta):
     return artifact["model"]
 
 
-def evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,model,out,trace=False):
+def evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,model,out,trace=False,mpc_trace=False):
     rows=[]; traces=[]
+    trace=trace or mpc_trace
     monitored=MeteredEpisode(env,trace)
     for day in days:
-        cache=cache_day(fs,clf,delta,env,day)
+        regime_trace={} if mpc_trace else None
+        cache=cache_day(fs,clf,delta,env,day,regime_trace)
         for seed in seeds:
             for name in names:
                 agent=make_agent(name,env,fs,cache,lib,slib,value,soc,model)
+                if mpc_trace and isinstance(agent,RiskAgent):
+                    agent.decision_trace=True; agent.regime_trace=regime_trace
                 r=run_episode(monitored,agent,day,seed,soc)
                 r.update(monitored.totals)
                 r.update(controller=name,inventory_adjusted_eur=float(r["profit_eur"]+value*env.plant.battery.e_max_kwh*(r["final_soc"]-soc)))
@@ -178,6 +183,20 @@ def evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,model,out,trac
                     r.update(limited_solves=agent.limited_solves,risk_fallbacks=agent.risk_fallbacks,
                              prospective_trades=agent.prospective_trades)
                 rows.append(r)
+                if mpc_trace:
+                    folder=out.with_name(out.name+"_mpc")/str(r["date"])/f"{name}_seed{seed}"
+                    start=env.day_start_index(day)
+                    key=dict(controller=name,date=r["date"],day=day,activation_seed=seed)
+                    decisions=agent.decisions if isinstance(agent,RiskAgent) else []
+                    if isinstance(agent,RiskAgent):
+                        write_episode(folder,decisions,key,env._ts[start:start+env.episode_len])
+                    folder.mkdir(parents=True,exist_ok=True)
+                    gate_slots=[d["gate_t"] for d in decisions]
+                    actual=[]
+                    for step,rec in enumerate(monitored.records):
+                        gate=max((g for g in gate_slots if g<=step),default=None)
+                        actual.append(dict(rec,**key,delivery_t=step,gate_t=gate))
+                    pd.DataFrame(actual).to_csv(folder/"executed_steps.csv",index=False)
                 if trace:
                     traces.extend(dict(rec,controller=name,date=r["date"],day=day,activation_seed=seed) for rec in monitored.records)
                 print(f"{r['date']} seed={seed} {name:20s} EUR={r['profit_eur']:.2f} adj={r['inventory_adjusted_eur']:.2f} failures={r.get('solve_failures',0)}",flush=True)
@@ -238,6 +257,7 @@ def main():
     p.add_argument("--rollouts",type=int,default=3,help="Base and alternating low/high SOC interventions")
     p.add_argument("--with-learned",action="store_true")
     p.add_argument("--trace",action="store_true",help="Save 15-min native step logs")
+    p.add_argument("--mpc-trace",action="store_true",help="Save internal MPC CSVs per day/controller/seed; implies --trace")
     p.add_argument("--models-dir",type=Path,default=ROOT/"outputs/exp9_models")
     p.add_argument("--xlsx",type=Path,default=ROOT/"data/manakidis/System_Imbalance_Forecasting_Sensitivity_Analysis_Data_2025.xlsx")
     args=p.parse_args()
@@ -276,7 +296,7 @@ def main():
     out=ROOT/"outputs"/f"exp9_{args.split}_d{len(days)}_s{len(seeds)}_{'learned' if args.with_learned else 'fixed'}"
     out.parent.mkdir(parents=True,exist_ok=True)
     print(f"Experiment 9 {args.split}: {len(days)} days, seeds={seeds}, original D1, {names}",flush=True)
-    df=evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,model,out,args.trace)
+    df=evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,model,out,args.trace,args.mpc_trace)
     summarize(df,names,days,env,seeds,value,out,args.days==0 and not args.smoke)
 
 
