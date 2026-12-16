@@ -85,7 +85,7 @@ def eligible_blocks(t,end,L,gate,block,current_due,future):
 
 
 def solve_risk_window(bat,grid,dt,pvs,prices,id_price,e0,target,cu,cd,activation_now,
-                      remaining,value,position,trades,beta,terminal_curve=None):
+                      remaining,value,position,trades,beta,terminal_curve=None,*,enforce_delivery=True):
     """Scenario prices/PV, shared open-loop base dispatch and trade proposals.
 
     A trade is optional; if selected, absolute net block mismatch must be
@@ -93,8 +93,11 @@ def solve_risk_window(bat,grid,dt,pvs,prices,id_price,e0,target,cu,cd,activation
     or for each individual MTU. No future activation forecast in this stage.
     """
     pvs,prices=np.asarray(pvs,float),np.asarray(prices,float)
-    if pvs.shape!=prices.shape or pvs.ndim!=2 or len(pvs)!=S:
+    if pvs.shape!=prices.shape or pvs.ndim!=2 or len(pvs) not in (1,S):
         raise ValueError("Scenario shapes")
+    n_scenarios=len(pvs)
+    if n_scenarios!=S and (enforce_delivery or beta>0):
+        raise ValueError("Point ablation requires no delivery constraint and beta=0")
     n=pvs.shape[1]; P,E=bat.p_pcs_kw,bat.e_max_kwh
     if n<1 or not np.isfinite(pvs).all() or not np.isfinite(prices).all():
         raise ValueError("Nonfinite scenario")
@@ -114,11 +117,16 @@ def solve_risk_window(bat,grid,dt,pvs,prices,id_price,e0,target,cu,cd,activation
         if not (0<=lo<hi<=n and lower<=0<=upper):
             raise ValueError("Invalid prospective trade bounds")
         mask=np.zeros(n); mask[lo:hi]=1.
-        y=cp.Variable(); z=cp.Variable(boolean=True)
-        cons += [y>=lower*z,y<=upper*z]
+        y=cp.Variable()
+        if enforce_delivery:
+            z=cp.Variable(boolean=True)
+            cons += [y>=lower*z,y<=upper*z]
+            active.append(z)
+        else:
+            cons += [y>=lower,y<=upper]
         newpos=newpos+mask*y
         id_cash+=dt/1000.*float(np.asarray(id_price)@mask)*y
-        ys.append(y); active.append(z)
+        ys.append(y)
     max_grid=max(grid.export_cap_kw,grid.import_cap_kw)*(1+grid.loss_frac)
     for (lo,hi,_,_),z in zip(trades,active):
         bad=cp.Variable(S,boolean=True)
@@ -132,7 +140,7 @@ def solve_risk_window(bat,grid,dt,pvs,prices,id_price,e0,target,cu,cd,activation
     # DAM/capacity and fixed activation revenue omitted (constant in this model).
     ret=cp.hstack([dt/1000.*(p@(m-a-newpos))+id_cash-deg
                    for p,m in zip(prices,meters)])
-    obj=cp.sum(ret)/S
+    obj=cp.sum(ret)/n_scenarios
     if beta>0:
         threshold=cp.Variable(); short=cp.Variable(S,nonneg=True)
         cons += [short>=threshold-ret]
@@ -182,7 +190,13 @@ def d1_known_cash(agent,obs,plan):
 
 class RiskAgent(PilotAgent):
     def __init__(self,env,fs,cache,lib,scenario_lib,value,soc,beta,future,
-                 terminal_model=None,flex_model=None,fraction=.5):
+                 terminal_model=None,flex_model=None,fraction=.5,*,scenario_mode="historical",
+                 enforce_delivery=True,fallback_risk=RISK):
+        if scenario_mode not in ("historical","point"):
+            raise ValueError("Unknown scenario mode")
+        self.scenario_mode=scenario_mode
+        self.enforce_delivery=enforce_delivery
+        self.fallback_risk=fallback_risk
         self.scenario_lib=scenario_lib
         self.beta,self.future=beta,future
         self.terminal_model,self.flex_model=terminal_model,flex_model
@@ -235,8 +249,11 @@ class RiskAgent(PilotAgent):
             pv=np.maximum(context[t:end,0].copy(),0.); pv[0]=max(x[2],0.)
             dam,spread=self.forecast_cache[(int(self.env._i0),t)]
             price=signal(dam[:n],spread[:n],"D",True,self.dt_hours)
-            pvs,prices=scenario_window(self.scenario_lib,pv,dam[:n],price,t,
-                bool(mask[0]>.5),self.env._wx_visible_steps,self.battery_cfg.p_pcs_kw)
+            if self.scenario_mode=="point":
+                pvs,prices=pv[None,:],price[None,:]
+            else:
+                pvs,prices=scenario_window(self.scenario_lib,pv,dam[:n],price,t,
+                    bool(mask[0]>.5),self.env._wx_visible_steps,self.battery_cfg.p_pcs_kw)
             pos=np.asarray(self._day_ahead_schedule[t:end],float)+np.asarray(self.env.id_adjustment_profile_kw[t:end],float)
             specs=eligible_blocks(t,end,L,self.env.intraday_gate_steps,self.env.intraday_block_steps,due,self.future)
             trades=[]
@@ -254,7 +271,7 @@ class RiskAgent(PilotAgent):
             try:
                 self.plan,ys,status=solve_risk_window(self.battery_cfg,self.grid_cfg,self.dt_hours,
                     pvs,prices,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
-                    cu,cd,a,L-end,self.value,pos,trades,self.beta,curve)
+                    cu,cd,a,L-end,self.value,pos,trades,self.beta,curve,enforce_delivery=self.enforce_delivery)
                 self.limited_solves+=int(status==cp.USER_LIMIT)
                 self.prospective_trades+=sum(g>t for g,_,_ in specs)
                 if due:
@@ -268,7 +285,7 @@ class RiskAgent(PilotAgent):
                 try:
                     self.plan,_=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
                         pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
-                        cu,cd,a,L-end,self.value,pos,RISK,None)
+                        cu,cd,a,L-end,self.value,pos,self.fallback_risk,None)
                 except (RuntimeError,cp.error.SolverError):
                     self.plan=np.empty(0)
             self.plan_gate=t
