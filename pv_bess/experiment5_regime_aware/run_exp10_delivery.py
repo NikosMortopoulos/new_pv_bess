@@ -57,7 +57,8 @@ def write_delivery_trace(folder,decisions,key,records):
     pd.DataFrame(rows,columns=cols).to_csv(folder/"delivery_constraints.csv",index=False)
 
 
-def evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,out,trace):
+def evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,out,trace,
+             *, agent_factory=make_agent, additional_trace=None, episode_metrics=None):
     rows=[]; steps=[]
     # Always monitor native settlement and compute realized delivery diagnostics.
     monitored=MeteredEpisode(env,True)
@@ -66,7 +67,7 @@ def evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,out,trace):
         cache=cache_day(fs,clf,delta,env,day,regime_trace)
         for seed in seeds:
             for name in names:
-                agent=make_agent(name,env,fs,cache,lib,slib,value,soc)
+                agent=agent_factory(name,env,fs,cache,lib,slib,value,soc)
                 if trace and isinstance(agent,RiskAgent):
                     agent.decision_trace=True; agent.regime_trace=regime_trace
                 r=run_episode(monitored,agent,day,seed,soc)
@@ -90,6 +91,7 @@ def evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,out,trace):
                 traded=blocks.id_kw.abs()>1e-3
                 r["traded_blocks"]=int(traded.sum())
                 r["traded_blocks_over_25kwh"]=int((traded & (blocks.imbalance.abs()>25.+1e-5)).sum())
+                if episode_metrics is not None: r.update(episode_metrics(df))
                 rows.append(r)
                 if trace:
                     key=dict(controller=name,date=r["date"],day=day,activation_seed=seed)
@@ -100,6 +102,7 @@ def evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,out,trace):
                         start=env.day_start_index(day)
                         write_episode(folder,decisions,key,env._ts[start:start+env.episode_len],executed_steps=recs)
                         if isinstance(agent,DeliveryAgent): write_delivery_trace(folder,decisions,key,recs)
+                        if additional_trace is not None: additional_trace(folder,decisions,key,recs)
                     slots=[d["gate_t"] for d in decisions]
                     actual=[dict(rec,**key,delivery_t=i,gate_t=max((t for t in slots if t<=i),default=None))
                             for i,rec in enumerate(recs)]

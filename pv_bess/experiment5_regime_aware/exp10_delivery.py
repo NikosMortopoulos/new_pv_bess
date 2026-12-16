@@ -27,7 +27,7 @@ def checked(prob):
 
 def solve_delivery_window(bat, grid, dt, pvs, prices, id_price, e0, target,
                           cu, cd, activation_now, remaining, value, position, trades,
-                          *, locked_steps, decision=None, time_limit=30.):
+                          *, locked_steps, decision=None, time_limit=30., regularization=None):
     """Minimize predicted absolute delivery error, then maximize expected money.
 
     Every slot of the COMPLETE schedule is in the first objective, including
@@ -36,6 +36,10 @@ def solve_delivery_window(bat, grid, dt, pvs, prices, id_price, e0, target,
     overall first-stage mismatch or any locked-slot mismatch. All errors are
     in kWh. Prioritize a feasible delivery-only incumbent if an economic
     solve is unsuccessful, rather than reverting to speculative dispatch.
+
+    Experiment 11 opt-in: delivery priority applies to error in excess of
+    the existing slot tolerance; positive tracking weights penalize all
+    error in the economic tie-break. With no opt-in, Exp10 is unchanged.
     """
     pvs, prices = np.asarray(pvs, float), np.asarray(prices, float)
     pos, id_price = np.asarray(position,float), np.asarray(id_price,float)
@@ -46,6 +50,8 @@ def solve_delivery_window(bat, grid, dt, pvs, prices, id_price, e0, target,
         raise ValueError("Invalid delivery window")
     if not all(np.isfinite(v).all() for v in (pvs,prices,pos,id_price)):
         raise ValueError("Nonfinite MPC inputs")
+    band = SLOT_EPS_KWH if regularization is not None else 0.
+    from exp11_weights import excess_kwh, tracking_cost_eur
     P,E=bat.p_pcs_kw,bat.e_max_kwh
     a=np.zeros(n); a[0]=activation_now
     q,e,m0,deg,cons=physical_path(bat,grid,dt,pvs[0],e0,cu,cd,a)
@@ -75,7 +81,7 @@ def solve_delivery_window(bat, grid, dt, pvs, prices, id_price, e0, target,
     errors=[dt*(m-a-newpos) for m in meters]
     slack=cp.Variable((ns,n),nonneg=True,name="delivery_abs_kwh")
     for j,err in enumerate(errors):
-        cons += [slack[j]>=err,slack[j]>=-err]
+        cons += [slack[j]>=err-band,slack[j]>=-err-band]
     # Conditional strict backing only for NEW trade(s). The big-M follows
     # from metered injection, requested activation and schedule power bounds.
     grid_bound=max(grid.export_cap_kw,grid.import_cap_kw)
@@ -99,6 +105,13 @@ def solve_delivery_window(bat, grid, dt, pvs, prices, id_price, e0, target,
     cons += [e[-1]+ts[0]>=lo,e[-1]-ts[1]<=hi]
     continuation=value*e[-1] if remaining else 0.
     economic=cp.sum(ret)/ns-TERMINAL_PENALTY*cp.sum(ts)+continuation
+    unregularized=economic
+    if regularization is not None:
+        rho_pos,rho_neg,weight_spread=regularization.weights(prices,id_price)
+        cost=sum(cp.sum(cp.multiply(rho_pos[j],cp.pos(err))+
+                        cp.multiply(rho_neg[j],cp.pos(-err)))
+                 for j,err in enumerate(errors))/(1000.*ns)
+        economic=economic-cost
     delivery=cp.sum(slack)/ns
 
     # Stage 1 is in physical units, independent of forecast prices.
@@ -116,7 +129,7 @@ def solve_delivery_window(bat, grid, dt, pvs, prices, id_price, e0, target,
     first_err=np.stack([np.asarray(err.value,float) for err in errors])
     second_cons=cons+[delivery<=best+LEX_TOL_KWH]
     if locked_steps:
-        locked_abs=np.abs(first_err[:,:locked_steps])+LEX_TOL_KWH
+        locked_abs=np.maximum(np.abs(first_err[:,:locked_steps]),band)+LEX_TOL_KWH
         for j,err in enumerate(errors):
             second_cons += [err[:locked_steps]<=locked_abs[j],-err[:locked_steps]<=locked_abs[j]]
     second=cp.Problem(cp.Maximize(economic),second_cons)
@@ -137,10 +150,12 @@ def solve_delivery_window(bat, grid, dt, pvs, prices, id_price, e0, target,
         for v,val in first_vars:
             v.save_value(val)
     err_final=np.stack([np.asarray(err.value,float) for err in errors])
-    mismatch=float(np.abs(err_final).sum()/ns)
+    first_excess=excess_kwh(first_err,band)
+    final_excess=excess_kwh(err_final,band)
+    mismatch=float(final_excess.sum()/ns)
     if mismatch>best+LEX_TOL_KWH+FEAS_TOL:
         raise RuntimeError("Delivery priority violated")
-    if locked_steps and np.max(np.abs(err_final[:,:locked_steps])-np.abs(first_err[:,:locked_steps]))>LEX_TOL_KWH+FEAS_TOL:
+    if locked_steps and np.max(final_excess[:,:locked_steps]-first_excess[:,:locked_steps])>LEX_TOL_KWH+FEAS_TOL:
         raise RuntimeError("Closed-gate delivery priority violated")
     status=str(second.status if use_economic else first.status)
     if decision is not None:
@@ -155,10 +170,25 @@ def solve_delivery_window(bat, grid, dt, pvs, prices, id_price, e0, target,
             [np.zeros(ns) for _ in zs],ret,id_cash,deg,ts,continuation,
             None,None,lo,hi,dt,prices,EPS_KWH,0.,1/3,TERMINAL_PENALTY,E)
         decision.update(delivery_min_kwh=best,delivery_final_kwh=mismatch,
-            delivery_extra_kwh=mismatch-best,delivery_locked_initial_kwh=float(np.abs(first_err[:,:locked_steps]).sum()/ns),
-            delivery_locked_final_kwh=float(np.abs(err_final[:,:locked_steps]).sum()/ns),
+            delivery_extra_kwh=mismatch-best,delivery_locked_initial_kwh=float(first_excess[:,:locked_steps].sum()/ns),
+            delivery_locked_final_kwh=float(final_excess[:,:locked_steps].sum()/ns),
             slot_tolerance_kwh=SLOT_EPS_KWH,delivery_stage_certified=first.status==cp.OPTIMAL,
             economic_stage_used=use_economic,delivery_phase1_error_kwh=first_err)
+        if regularization is not None:
+            reg_cost=tracking_cost_eur(err_final,rho_pos,rho_neg)
+            cost_eur=float(reg_cost.sum()/ns)
+            decision.update(delivery_metric="excess_above_slot_band",
+                delivery_priority_band_kwh=band,
+                phase1_absolute_error_kwh=float(np.abs(first_err).sum()/ns),
+                final_absolute_error_kwh=float(np.abs(err_final).sum()/ns),
+                tracking_mode=regularization.mode,rho0_eur_mwh=regularization.rho0,
+                tracking_gamma=regularization.gamma,
+                tracking_rho_pos_eur_mwh=rho_pos,tracking_rho_neg_eur_mwh=rho_neg,
+                tracking_weight_spread_eur_mwh=weight_spread,
+                tracking_cost_slot_eur=reg_cost,tracking_cost_eur=cost_eur,
+                tracking_contribution_eur=-cost_eur,
+                unregularized_economic_objective_eur=float(unregularized.value),
+                objective_residual_eur=decision["objective_residual_eur"]+cost_eur)
     return np.asarray(q.value,float),[float(y.value) for y in ys],status,use_economic
 
 
@@ -168,6 +198,9 @@ class DeliveryAgent(RiskAgent):
         super().reset()
         self.delivery_only_solves=0
         self.delivery_certified_solves=0
+
+    def solve_window(self,*args,**kwargs):
+        return solve_delivery_window(*args,**kwargs)
 
     def act(self,obs):
         mask=np.asarray(obs["action_mask"]); action=self._blank_action()
@@ -227,7 +260,7 @@ class DeliveryAgent(RiskAgent):
                     locked_steps=locked)
                 self.decisions.append(decision)
             try:
-                self.plan,ys,status,economic=solve_delivery_window(self.battery_cfg,self.grid_cfg,
+                self.plan,ys,status,economic=self.solve_window(self.battery_cfg,self.grid_cfg,
                     self.dt_hours,pvs,prices,context[t:end,2],x[1],
                     self.soc_target*self.battery_cfg.e_max_kwh,cu,cd,a,L-end,self.value,pos,trades,
                     locked_steps=locked,decision=decision)
