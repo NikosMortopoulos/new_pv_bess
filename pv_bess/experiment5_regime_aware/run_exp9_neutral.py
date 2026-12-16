@@ -189,7 +189,7 @@ def evaluate(env,fs,clf,delta,lib,slib,value,soc,days,seeds,names,model,out,trac
                     key=dict(controller=name,date=r["date"],day=day,activation_seed=seed)
                     decisions=agent.decisions if isinstance(agent,RiskAgent) else []
                     if isinstance(agent,RiskAgent):
-                        write_episode(folder,decisions,key,env._ts[start:start+env.episode_len])
+                        write_episode(folder,decisions,key,env._ts[start:start+env.episode_len],monitored.records)
                     folder.mkdir(parents=True,exist_ok=True)
                     gate_slots=[d["gate_t"] for d in decisions]
                     actual=[]
