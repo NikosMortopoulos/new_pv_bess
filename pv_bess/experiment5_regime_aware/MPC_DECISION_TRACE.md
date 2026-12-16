@@ -33,15 +33,17 @@ Under outputs/exp9_validation_d8_s1_fixed_mpc/YYYY-MM-DD/CONTROLLER_seed0/
   = lower/middle/upper SI tercile), historical scenario day index,
   shared base/total battery power and SOC/energy start/end,
   activation assumption, base and proposed commercial positions,
-  scenario meter/imbalance and forecast settlement. The selected_plan_kw
+  scenario meter/imbalance and forecast settlement. The actual_* columns are joined from the corresponding executed step after the episode; never supplied to the controller. The selected_plan_kw
   column is the plan used by the agent, including fallback when relevant.
 - trades.csv: one row per gate × scenario × proposed eligible block;
   proposed signed kW/kWh/cash, bounds, binary flags, block net mismatch and
   raw tolerance margin. Positive trades sell, negative trades buy. Only
   the current gate's submitted_trade_kw can execute; confirm application
   and realized settlements in executed_steps.csv. Future proposals are
-  not executed. Margin = EPS_KWH - abs(net block mismatch); a negative
+  not executed. The realized block imbalance and ID position are provided for comparison, not as the outcome of an unexecuted proposal. Margin = EPS_KWH - abs(net block mismatch); a negative
   margin is permitted for a relaxed scenario or disabled constraint.
+- variables.csv: one row per scalar primal-variable entry, with CVXPY name, shape and index; includes internal MILP binaries. Names are solver-generated and gate-local, not stable across runs.
+- terminal_context.csv: numeric continuation-model context feature entries by gate and index.
 - scenarios.csv: per-scenario predicted return and its SIDC/imbalance/
   degradation components; equal scenario weights (point case has one).
 - terminal_curve.csv: 19 HGB knots when learned continuation is used.
