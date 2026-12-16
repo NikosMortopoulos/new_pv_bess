@@ -23,6 +23,7 @@ from run_exp6_native import PilotAgent,physical_path,solve_in_day,historical_lib
 from run_stage1_value import context_at_gate
 from value_estimators import fit_one,value_curve
 from run_exp7_hedging import lower_cvar
+from mpc_decision_trace import capture_solution, capture_solver
 
 ROOT=Path(__file__).resolve().parents[1]
 H=32
@@ -55,7 +56,7 @@ def price_pv_library(env,days):
     return rows
 
 
-def scenario_window(lib,pv,dam,mean_price,t,precommit,visible_steps,P):
+def scenario_window(lib,pv,dam,mean_price,t,precommit,visible_steps,P,source_days=None):
     """Historical paired PV/spread paths; center spreads on the regime forecast.
 
     Select on forecast/visible DAM only. Three equal-weight representatives
@@ -70,6 +71,7 @@ def scenario_window(lib,pv,dam,mean_price,t,precommit,visible_steps,P):
     ranked=sorted(close,key=lambda r:(float(np.mean(r["spread"][sl])),r["day"]))
     groups=np.array_split(np.arange(len(ranked)),S)
     picked=[ranked[int(g[len(g)//2])] for g in groups]
+    if source_days is not None: source_days.extend(r["day"] for r in picked)
     spreads=np.stack([r["spread"][sl] for r in picked])
     prices=np.asarray(mean_price)+spreads-spreads.mean(axis=0)
     pvs=np.stack([np.maximum(0.,pv+r["pv"][sl]-historical_fc(r)) for r in picked])
@@ -85,7 +87,7 @@ def eligible_blocks(t,end,L,gate,block,current_due,future):
 
 
 def solve_risk_window(bat,grid,dt,pvs,prices,id_price,e0,target,cu,cd,activation_now,
-                      remaining,value,position,trades,beta,terminal_curve=None,*,enforce_delivery=True):
+                      remaining,value,position,trades,beta,terminal_curve=None,*,enforce_delivery=True,decision=None):
     """Scenario prices/PV, shared open-loop base dispatch and trade proposals.
 
     A trade is optional; if selected, absolute net block mismatch must be
@@ -128,8 +130,10 @@ def solve_risk_window(bat,grid,dt,pvs,prices,id_price,e0,target,cu,cd,activation
         id_cash+=dt/1000.*float(np.asarray(id_price)@mask)*y
         ys.append(y)
     max_grid=max(grid.export_cap_kw,grid.import_cap_kw)*(1+grid.loss_frac)
+    bad_flags=[]
     for (lo,hi,_,_),z in zip(trades,active):
         bad=cp.Variable(S,boolean=True)
+        bad_flags.append(bad)
         # Safe bound on absolute mismatch from bounded meter, activation, position.
         big=dt*(hi-lo)*(max_grid+max(grid.export_cap_kw,grid.import_cap_kw)+P)+EPS_KWH
         cons += [cp.sum(bad)<=MISSES]
@@ -141,6 +145,7 @@ def solve_risk_window(bat,grid,dt,pvs,prices,id_price,e0,target,cu,cd,activation
     ret=cp.hstack([dt/1000.*(p@(m-a-newpos))+id_cash-deg
                    for p,m in zip(prices,meters)])
     obj=cp.sum(ret)/n_scenarios
+    threshold=short=None
     if beta>0:
         threshold=cp.Variable(); short=cp.Variable(S,nonneg=True)
         cons += [short>=threshold-ret]
@@ -155,17 +160,26 @@ def solve_risk_window(bat,grid,dt,pvs,prices,id_price,e0,target,cu,cd,activation
     slack=cp.Variable(2,nonneg=True)
     cons += [e[-1]+slack[0]>=lo,e[-1]-slack[1]<=hi]
     obj-=TERMINAL_PENALTY*cp.sum(slack)
+    continuation=0.
     if remaining:
-        if terminal_curve is None: obj+=value*e[-1]
+        if terminal_curve is None:
+            continuation=value*e[-1]; obj+=continuation
         else:
             continuation,cc=terminal_pwl(e[-1],*terminal_curve); cons+=cc
             obj+=continuation
     prob=cp.Problem(cp.Maximize(obj),cons)
-    prob.solve(solver="HIGHS",time_limit=30.,mip_rel_gap=.002)
+    try:
+        prob.solve(solver="HIGHS",time_limit=30.,mip_rel_gap=.002)
+    finally:
+        if decision is not None: capture_solver(decision,prob)
     if prob.status not in {cp.OPTIMAL,cp.OPTIMAL_INACCURATE,cp.USER_LIMIT} or q.value is None:
         raise RuntimeError(f"Risk MPC: {prob.status}")
     if any(c.violation() is None or np.max(np.asarray(c.violation()))>2e-4 for c in cons):
         raise RuntimeError("Risk MPC feasibility check failed")
+    if decision is not None:
+        capture_solution(decision,prob,q,e,meters,a,newpos,ys,active,bad_flags,
+            ret,id_cash,deg,slack,continuation,threshold,short,lo,hi,
+            dt,prices,EPS_KWH,beta,ALPHA,TERMINAL_PENALTY,E)
     return np.asarray(q.value,float),[float(y.value) for y in ys],str(prob.status)
 
 
@@ -201,6 +215,7 @@ class RiskAgent(PilotAgent):
         self.beta,self.future=beta,future
         self.terminal_model,self.flex_model=terminal_model,flex_model
         self.fraction=fraction
+        self.decision_trace=False; self.regime_trace={}
         super().__init__(env,fs,cache,lib,"original",True,True,value,soc,RISK)
 
     def reset(self):
@@ -208,6 +223,7 @@ class RiskAgent(PilotAgent):
         self.contexts={}; self.d1_features=None; self.selected_fraction=self.fraction
         self.predicted_flex_gain=0.; self.prospective_trades=0; self.limited_solves=0
         self.risk_fallbacks=0
+        self.decisions=[]
 
     def _plan_for_fraction(self,obs,fraction):
         self.reserve_power_cap_kw=fraction*self.battery_cfg.p_pcs_kw
@@ -243,17 +259,19 @@ class RiskAgent(PilotAgent):
         a=observed_activation_kw(self.env,x,cu,cd)
         target=self._target_slice()
         due=bool(mask[1]>.5 and target.start<target.stop)
+        decision=None
         if t%2==0 or due:
             end=min(L,t+H); n=end-t
             context=self._day_ahead_context_chunks(obs)
             pv=np.maximum(context[t:end,0].copy(),0.); pv[0]=max(x[2],0.)
             dam,spread=self.forecast_cache[(int(self.env._i0),t)]
             price=signal(dam[:n],spread[:n],"D",True,self.dt_hours)
+            source_days=[] if self.decision_trace else None
             if self.scenario_mode=="point":
                 pvs,prices=pv[None,:],price[None,:]
             else:
                 pvs,prices=scenario_window(self.scenario_lib,pv,dam[:n],price,t,
-                    bool(mask[0]>.5),self.env._wx_visible_steps,self.battery_cfg.p_pcs_kw)
+                    bool(mask[0]>.5),self.env._wx_visible_steps,self.battery_cfg.p_pcs_kw,source_days)
             pos=np.asarray(self._day_ahead_schedule[t:end],float)+np.asarray(self.env.id_adjustment_profile_kw[t:end],float)
             specs=eligible_blocks(t,end,L,self.env.intraday_gate_steps,self.env.intraday_block_steps,due,self.future)
             trades=[]
@@ -268,10 +286,31 @@ class RiskAgent(PilotAgent):
                 if self.terminal_model is not None:
                     b=self.battery_cfg
                     curve=value_curve(self.terminal_model,z,b.soc_min*b.e_max_kwh,b.soc_max*b.e_max_kwh,b.e_max_kwh)
+            if self.decision_trace:
+                probs=self.regime_trace.get((int(self.env._i0),t))
+                decision=dict(gate_t=t,end_t=end,dt_h=self.dt_hours,
+                    current_sidc_due=due,scenario_mode=self.scenario_mode,
+                    delivery_constraints=self.enforce_delivery,beta=self.beta,
+                    initial_energy_kwh=float(x[1]),initial_soc=float(x[0]),
+                    cap_up_kw=cu,cap_down_kw=cd,target_energy_kwh=self.soc_target*self.battery_cfg.e_max_kwh,
+                    mean_pv_kw=pv.copy(),mean_imb_price_eur_mwh=price.copy(),
+                    dam_price_eur_mwh=dam[:n].copy(),regime_spread_eur_mwh=spread[:n].copy(),
+                    regime_probabilities=None if probs is None else probs[:n].copy(),
+                    scenario_pv_kw=pvs.copy(),scenario_imb_price_eur_mwh=prices.copy(),
+                    scenario_source_days=source_days,scenario_count=len(pvs),
+                    id_price_eur_mwh=context[t:end,2].copy(),base_position_kw=pos.copy(),
+                    dam_position_kw=self._day_ahead_schedule[t:end].copy(),
+                    existing_id_position_kw=np.asarray(self.env.id_adjustment_profile_kw[t:end],float).copy(),
+                    trade_specs=list(specs),trade_bounds=list(trades),
+                    terminal_curve=curve,terminal_value_eur_per_kwh=self.value,
+                    terminal_mode="none" if end==L else ("fixed" if curve is None else "hgb"),
+                    terminal_context=None if end==L else self.contexts[(t,end)].copy(),
+                    observed_activation_kw=a,accepted=False,fallback_status="not_used")
+                self.decisions.append(decision)
             try:
                 self.plan,ys,status=solve_risk_window(self.battery_cfg,self.grid_cfg,self.dt_hours,
                     pvs,prices,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
-                    cu,cd,a,L-end,self.value,pos,trades,self.beta,curve,enforce_delivery=self.enforce_delivery)
+                    cu,cd,a,L-end,self.value,pos,trades,self.beta,curve,enforce_delivery=self.enforce_delivery,decision=decision)
                 self.limited_solves+=int(status==cp.USER_LIMIT)
                 self.prospective_trades+=sum(g>t for g,_,_ in specs)
                 if due:
@@ -279,15 +318,20 @@ class RiskAgent(PilotAgent):
                     y=ys[0]; action["intraday"]=self._clip_intraday(np.array([y],np.float32))
                     self.id_abs_kwh+=abs(float(action["intraday"][0]))*(target.stop-target.start)*self.dt_hours
                     self.id_solves+=1
-            except (RuntimeError,cp.error.SolverError):
+                if decision is not None: decision["accepted"]=True
+            except (RuntimeError,cp.error.SolverError) as exc:
+                if decision is not None: decision["error"]=str(exc)
                 self.solve_failures+=1; self.id_failures+=int(due); self.risk_fallbacks+=1
                 # Do not execute a trade from an unconstrained fallback.
                 try:
                     self.plan,_=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
                         pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
                         cu,cd,a,L-end,self.value,pos,self.fallback_risk,None)
-                except (RuntimeError,cp.error.SolverError):
+                    if decision is not None: decision["fallback_status"]="solved"
+                except (RuntimeError,cp.error.SolverError) as exc:
                     self.plan=np.empty(0)
+                    if decision is not None:
+                        decision.update(fallback_status="failed",fallback_error=str(exc))
             self.plan_gate=t
         idx=t-self.plan_gate
         if not 0<=idx<len(self.plan):
@@ -304,15 +348,22 @@ class RiskAgent(PilotAgent):
             applied=float(np.clip(np.clip(q,-ch-a,dis-a),lo,hi))
         self.guard_interventions+=int(abs(applied-q)>1e-5)
         action["real_time"]=self._clip_low_level(applied)
+        if decision is not None:
+            decision.update(selected_plan_kw=self.plan.copy(),unclipped_rt_kw=q,
+                submitted_rt_kw=float(np.asarray(action["real_time"]).reshape(-1)[0]),
+                submitted_sidc_kw=float(np.asarray(action["intraday"]).reshape(-1)[0]) if due else None,
+                guard_lower_kw=safe_lo,guard_upper_kw=safe_hi)
         return action
 
 
-def cache_day(fs,clf,delta,env,day):
+def cache_day(fs,clf,delta,env,day,regime_trace=None):
     s=env.day_start_index(day); cache={}
     for t in range(0,fs.L,2):
         X,_=fs.block_features(s,t,fs.L)
         dam=X[:,fs.feat_names.index("dam_t")]
-        spread=clf.predict_proba(X[:FORECAST_STEPS])@delta
+        probs=clf.predict_proba(X[:FORECAST_STEPS])
+        spread=probs@delta
+        if regime_trace is not None: regime_trace[(s,t)]=probs.copy()
         if not np.isfinite(dam).all(): raise RuntimeError("Invalid visible DAM")
         cache[(s,t)]=(dam,spread)
     return cache
