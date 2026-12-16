@@ -54,6 +54,24 @@ class TraceTest(unittest.TestCase):
             write_episode(tmp,[d],key,stamps)
             self.assertEqual(len(pd.read_csv(Path(tmp)/"horizon.csv")),6)
             self.assertEqual(len(pd.read_csv(Path(tmp)/"gates.csv")),1)
+    def test_realized_join_and_flat_variables(self):
+        d=self.fixture()
+        d["primal_variables"]=[dict(name="scalar",shape=[],value=np.array(3.)),
+                               dict(name="vector",shape=[2],value=np.array([4.,5.]))]
+        d["terminal_context"]=np.array([.3,.7])
+        stamps=pd.date_range("2025-08-01",periods=2,freq="15min")
+        key=dict(controller="9D_future",date="2025-08-01",day=0,activation_seed=0)
+        actual=[dict(pv_kw=80.,soc=.4,imbalance_kwh=1.),
+                dict(pv_kw=90.,soc=.5,imbalance_kwh=-2.,id_adjustment_kw=10.)]
+        r=tables([d],key,stamps,actual)
+        self.assertEqual(len(r["variables"]),3)
+        self.assertEqual([x["value"] for x in r["variables"]],[3.,4.,5.])
+        self.assertEqual(len(r["terminal_context"]),2)
+        self.assertEqual(r["horizon"][1]["actual_pv_kw"],90.)
+        self.assertEqual(r["trades"][0]["realized_block_imbalance_kwh"],-2.)
+        with self.assertRaises(ValueError):
+            tables([d],key,stamps,actual[:1])
+
     def test_missing_gap(self):
         d={}
         capture_solver(d,SimpleNamespace(status="user_limit",solver_stats=None))
