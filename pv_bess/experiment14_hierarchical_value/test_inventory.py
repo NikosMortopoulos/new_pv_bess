@@ -2,7 +2,7 @@
 from types import SimpleNamespace as NS
 import unittest
 import numpy as np
-from run_14a import select_window, curve_tables
+from run_14a import select_window, curve_tables, causal_terminal_target, native_rollout
 from oracle_teacher import solve_inventory_oracle
 from pv_bess_gym.oracle import solve_oracle
 
@@ -54,6 +54,40 @@ class InventoryTests(unittest.TestCase):
         low=solve_inventory_oracle(env,0,soc_init=.5,activation_seed=0,allow_imbalance=False,backed_proxy=True)
         high=solve_inventory_oracle(env,0,soc_init=.95,activation_seed=0,allow_imbalance=False,backed_proxy=True)
         self.assertGreater(low.objective_eur,high.objective_eur)
+
+    def test_causal_target_alignment_and_rollover(self):
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        components=["dam_eur","id_eur","imbalance_eur","afrr_capacity_eur",
+                    "afrr_activation_eur","degradation_eur","penalties_eur"]
+        env=fake_env()
+        target_calls=[]
+        class Meter:
+            def __init__(self,env,trace):
+                self.records=[{} for _ in range(env.episode_len)]
+                self.totals={}
+        def fake_run(monitored,agent,day,seed,soc):
+            target_calls.append((day,soc,agent.soc_target))
+            return dict(profit_eur=0.,final_soc=soc+.01,absolute_imbalance_kwh=0.,
+                        shortfall_mwh=0.,throughput_kwh=0.,curtailed_kwh=0.,
+                        violation_kw_sum=0.,activation_requested_kwh=0.,
+                        activation_delivered_kwh=0.,**{k:0. for k in components})
+        mocks={"pv_bess_gym.benchmark.episodes":NS(run_episode=fake_run,COMPONENTS=components),
+               "run_exp9_neutral":NS(MeteredEpisode=Meter)}
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules,mocks):
+            for teacher, expected in (("causal-joint-aligned",[.2,.21]),
+                                      ("causal-joint",[.5,.5])):
+                target_calls.clear()
+                native_rollout(env,[0,1],0,.2,
+                    lambda day,soc:NS(soc_target=causal_terminal_target(teacher,soc,.5)),
+                    Path(folder))
+                np.testing.assert_allclose([r[1] for r in target_calls],[.2,.21])
+                np.testing.assert_allclose([r[2] for r in target_calls],expected)
+                import pandas as pd
+                rows=pd.read_csv(Path(folder)/"native_daily.csv")
+                np.testing.assert_allclose(rows.mpc_terminal_soc_target,expected)
 
     def test_window_guard(self):
         env=fake_env()

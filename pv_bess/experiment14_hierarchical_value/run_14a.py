@@ -19,7 +19,8 @@ from oracle_teacher import solve_inventory_oracle
 STARTS = dict(winter="2025-02-20", spring="2025-05-15",
               summer="2025-08-01", autumn="2025-09-15")
 TEST_CUTOFF = "2025-10-01"
-TEACHERS = ("oracle-deliver", "backed-proxy", "oracle-unrestricted", "causal-joint")
+CAUSAL_TEACHERS = ("causal-joint", "causal-joint-aligned")
+TEACHERS = ("oracle-deliver", "backed-proxy", "oracle-unrestricted", *CAUSAL_TEACHERS)
 KEYS = ["season", "origin", "horizon_days", "activation_seed", "teacher",
         "salvage_eur_kwh"]
 
@@ -89,18 +90,33 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2, default=str, allow_nan=False), encoding="utf-8")
 
 
+def causal_terminal_target(teacher, incoming_soc, fixed_target):
+    """Align the soft joint-MPC target to the actual incoming daily SOC."""
+    if teacher == "causal-joint-aligned":
+        return float(incoming_soc)
+    if teacher == "causal-joint":
+        return float(fixed_target)
+    raise ValueError(f"Unknown causal teacher {teacher}")
+
+
 def native_rollout(env, days, seed, soc, agent_for, folder):
     from pv_bess_gym.benchmark.episodes import run_episode, COMPONENTS
     from run_exp9_neutral import MeteredEpisode
     daily = []
     for i, day in enumerate(days):
         monitored = MeteredEpisode(env, True)
-        agent = agent_for(day)
+        agent = agent_for(day, soc)
         r = run_episode(monitored, agent, day, seed, soc)
         if len(monitored.records) != env.episode_len:
             raise RuntimeError("Incomplete native replay")
         r.update(monitored.totals)
         r["initial_soc"] = soc
+        target = getattr(agent, "soc_target", None)
+        r["mpc_terminal_soc_target"] = None if target is None else float(target)
+        if target is not None:
+            r["mpc_terminal_soc_error"] = float(r["final_soc"])-float(target)
+        cfg = getattr(agent, "config", None)
+        r["d1_terminal_soc_target"] = getattr(cfg, "terminal_soc_target", None)
         for k in ("solve_failures","id_failures","guard_interventions","fallback_steps"):
             if hasattr(agent,k): r[k] = getattr(agent,k)
         cash = sum(r[k] for k in COMPONENTS[:5])-r["degradation_eur"]-r["penalties_eur"]
@@ -128,7 +144,7 @@ def one_point(env, days, seed, soc, teacher, salvage, folder, args, agent_for=No
     E = float(env.plant.battery.e_max_kwh)
     folder.mkdir(parents=True, exist_ok=False)
     started = time.perf_counter()
-    if teacher == "causal-joint":
+    if teacher in CAUSAL_TEACHERS:
         if agent_for is None: raise ValueError("Missing causal factory")
         result = native_rollout(env, days, seed, soc, agent_for, folder)
         cash = result["native_cash_eur"]
@@ -146,7 +162,7 @@ def one_point(env, days, seed, soc, teacher, salvage, folder, args, agent_for=No
             raise RuntimeError("Oracle objective reconciliation failed")
         np.savez_compressed(folder/"oracle_plan.npz",**o.plan)
         replay = OraclePlanAgent(env,o)
-        result = native_rollout(env,days,seed,soc,lambda day:replay,folder)
+        result = native_rollout(env,days,seed,soc,lambda day, incoming_soc:replay,folder)
         result.update(cash_eur=cash,value_eur=o.objective_eur,
             final_soc=float(o.plan["soc"][-1]),solver_upper_eur=o.upper_bound_eur,
             mip_gap=o.mip_gap,solver_status=o.status,solver_seconds=o.solve_seconds,
@@ -157,6 +173,9 @@ def one_point(env, days, seed, soc, teacher, salvage, folder, args, agent_for=No
             modeled_shortfall_kwh=float(o.plan["shortfall_kw"].sum()*env.market.dt_h),
             modeled_violation_kw_sum=float(o.plan["violation_kw"].sum()),**b)
     result["native_value_eur"]=result["native_cash_eur"]+salvage*E*result["native_final_soc"]
+    # This separate comparator neutralizes the starting inventory. It is not
+    # the continuation-value label used by curve_tables.
+    result["native_inventory_adjusted_eur"]=result["native_value_eur"]-salvage*E*soc
     result.update(initial_soc=soc,initial_energy_kwh=soc*E,
                   elapsed_seconds=time.perf_counter()-started)
     return result
@@ -172,7 +191,7 @@ def plots(curves, slopes, out):
             origin,h,seed,teacher,salvage=keys
             label=f"{origin}, {h}d, {teacher}, seed {seed}, salvage {salvage:g}"
             line,=axes[0].plot(g.initial_soc*100,g.relative_value_eur,marker=".",label=label)
-            if teacher!="causal-joint":
+            if teacher not in CAUSAL_TEACHERS:
                 axes[0].plot(g.initial_soc*100,g.native_relative_value_eur,
                              linestyle=":",color=line.get_color(),alpha=.7)
             m=slopes[(slopes.season==season)&(slopes.origin==origin)&
@@ -180,7 +199,7 @@ def plots(curves, slopes, out):
                      (slopes.teacher==teacher)&(slopes.salvage_eur_kwh==salvage)]
             x=(m.soc_left+m.soc_right)*50
             axes[1].plot(x,m.marginal_eur_kwh,marker=".",color=line.get_color())
-            if teacher!="causal-joint":
+            if teacher not in CAUSAL_TEACHERS:
                 axes[1].fill_between(np.asarray(x,float),np.asarray(m.solver_lower_eur_kwh,float),
                     np.asarray(m.solver_upper_eur_kwh,float),alpha=.12,color=line.get_color())
         axes[0].set_ylabel("Relative value vs 50% [EUR]")
@@ -195,8 +214,13 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--seasonal",action="store_true",help="All 12 origins; otherwise one summer origin")
+    p.add_argument("--seasons",nargs="+",choices=tuple(STARTS),help="Seasonal subset; requires --seasonal")
+    p.add_argument("--origins-per-season",type=int,choices=[1,2,3],default=3,
+                   help="1 origin with --horizons 3 gives one continuous 3-day block per season")
     p.add_argument("--horizons",type=int,nargs="+",default=[1])
-    p.add_argument("--soc-grid",type=float,nargs="+",default=[.05,.5,.95])
+    grid=p.add_mutually_exclusive_group()
+    grid.add_argument("--soc-grid",type=float,nargs="+",default=None)
+    grid.add_argument("--soc-step",type=int,choices=[1,5,15,45],help="Grid step in percentage points, from SOC 0.05 to 0.95 including 0.50")
     p.add_argument("--teachers",nargs="+",choices=TEACHERS,default=["oracle-deliver","backed-proxy","causal-joint"])
     p.add_argument("--salvage",type=float,nargs="+",default=[.10626],help="EUR/kWh terminal salvage; policy evaluated ex post, not reoptimized")
     p.add_argument("--seeds",type=int,default=1)
@@ -211,7 +235,12 @@ def main():
         or not np.isfinite(args.salvage).all() or args.seeds<1 or args.time_limit<=0
         or args.mip_gap<0 or args.delivery_epsilon<0):
         p.error("Invalid horizons, teachers, salvage or solver settings")
-    socs=sorted(set(args.soc_grid))
+    if args.seasons is not None and not args.seasonal:
+        p.error("--seasons requires --seasonal")
+    if args.seasons is not None and len(set(args.seasons))!=len(args.seasons):
+        p.error("Duplicate seasons")
+    socs=([i/100 for i in range(5,96,args.soc_step)] if args.soc_step else
+          sorted(set(args.soc_grid or [.05,.5,.95])))
     if len(socs)<2 or not np.isfinite(socs).all() or not any(np.isclose(socs,.5)):
         p.error("SOC grid requires at least two finite distinct points including 0.5")
     from pv_bess_gym.benchmark.tasks import load_protocol,make_task_env
@@ -227,11 +256,11 @@ def main():
     if not bat.soc_min<=socs[0]<=socs[-1]<=bat.soc_max: p.error("SOC outside native limits")
     seeds=proto["episode"]["activation_seeds"][:args.seeds]
     if len(seeds)!=args.seeds: p.error("Not enough activation seeds")
-    origins={s:[(dt.date.fromisoformat(d)+dt.timedelta(days=i)).isoformat() for i in range(3)]
-             for s,d in STARTS.items()} if args.seasonal else {"summer":[STARTS["summer"]]}
+    origins={s:[(dt.date.fromisoformat(d)+dt.timedelta(days=i)).isoformat() for i in range(args.origins_per_season)]
+             for s,d in STARTS.items() if args.seasons is None or s in args.seasons} if args.seasonal else {"summer":[STARTS["summer"]]}
     windows={(s,o,h):select_window(env,o,h) for s,os in origins.items() for o in os for h in args.horizons}
     excluded={d for ds in windows.values() for d in ds}
-    use_causal="causal-joint" in args.teachers
+    use_causal=any(t in CAUSAL_TEACHERS for t in args.teachers)
     # Native replay wrapper is shared across the teachers.
     sys.path.insert(0,str(ROOT/"experiment5_regime_aware"))
     from run_exp9_neutral import make_agent
@@ -242,7 +271,10 @@ def main():
         horizons=args.horizons,soc_grid=socs,teachers=args.teachers,seeds=seeds,salvage=args.salvage,
         delivery_epsilon_kwh=args.delivery_epsilon,solver_time_limit_s=args.time_limit,mip_gap=args.mip_gap,
         upper_bound_scope="solver bound for each teacher optimization only; strict delivery conditional; backed proxy not native upper bound",
-        causal_salvage="ex-post scoring only, fixed original_joint controller",
+        causal_salvage="ex-post scoring only, original_joint control law; aligned variant changes soft MPC target",
+        causal_targets={"causal-joint":float(proto["episode"]["soc_init"]),
+                        "causal-joint-aligned":"actual incoming SOC at each delivery-day start; held fixed within day"},
+        d1_target="unchanged original D-1 QP configuration for both policies",
         carry="native final SOC only; daily commercial/activation/controller reset",
         information="offline oracle sees future outcomes; no oracle inputs used by causal policy",
         files={str(f.relative_to(ROOT)):file_hash(f) for f in sorted(signals.glob("*")) if f.is_file()},
@@ -262,8 +294,9 @@ def main():
             caches={d:cache_day(fs,clf,delta,env,d) for d in window_days}
             meta["fit"][season]=fit_meta
             write_json(args.out/"manifest.json",meta)
-            def factory(day):
-                return make_agent("original_joint",env,fs,caches[day],[],[],value,float(proto["episode"]["soc_init"]))
+            def factory(teacher, day, incoming_soc):
+                target=causal_terminal_target(teacher,incoming_soc,proto["episode"]["soc_init"])
+                return make_agent("original_joint",env,fs,caches[day],[],[],value,target)
         for o in os:
             for h in args.horizons:
                 days=windows[season,o,h]
@@ -273,13 +306,27 @@ def main():
                             for soc in socs:
                                 key=dict(season=season,origin=o,horizon_days=h,activation_seed=seed,teacher=teacher,salvage_eur_kwh=salvage)
                                 folder=args.out/season/o/f"h{h}_seed{seed}_{teacher}_v{salvage:g}_soc{soc:g}"
-                                r=one_point(env,days,seed,soc,teacher,salvage,folder,args,factory)
+                                agent_for=(lambda day, incoming_soc:factory(teacher,day,incoming_soc)) if teacher in CAUSAL_TEACHERS else None
+                                r=one_point(env,days,seed,soc,teacher,salvage,folder,args,agent_for)
                                 rows.append({**key,**r})
                                 pd.DataFrame(rows).to_csv(args.out/"points.csv",index=False)
                                 print(f"{season} {o} {h}d {teacher} seed={seed} SOC={soc:.2f} value={r['value_eur']:.2f} native={r['native_value_eur']:.2f}",flush=True)
     curves,slopes=curve_tables(rows)
     curves.to_csv(args.out/"curves.csv",index=False)
     slopes.to_csv(args.out/"marginal_values.csv",index=False)
+    # Pool equally across evaluated origins for each seed and horizon.
+    # This is descriptive only (the overlapping windows are not IID).
+    grouped=curves.groupby(["horizon_days","activation_seed","teacher","salvage_eur_kwh","initial_soc"])
+    grouped.agg(n_origins=("origin","size"), mean_value_eur=("value_eur","mean"),
+                mean_relative_value_eur=("relative_value_eur","mean"),
+                mean_native_cash_eur=("native_cash_eur","mean"),
+                mean_native_inventory_adjusted_eur=("native_inventory_adjusted_eur","mean"),
+                mean_native_final_soc=("native_final_soc","mean")).reset_index().to_csv(
+                    args.out/"mean_curves.csv",index=False)
+    slopes.groupby(["horizon_days","activation_seed","teacher","salvage_eur_kwh","soc_left","soc_right"]).agg(
+        n_origins=("origin","size"),mean_marginal_eur_kwh=("marginal_eur_kwh","mean"),
+        mean_native_marginal_eur_kwh=("native_marginal_eur_kwh","mean")).reset_index().to_csv(
+            args.out/"mean_marginal_values.csv",index=False)
     if not args.no_plots: plots(curves,slopes,args.out)
     meta.update(complete=True,points=len(rows));write_json(args.out/"manifest.json",meta)
 

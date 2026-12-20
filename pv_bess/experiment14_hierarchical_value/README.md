@@ -141,3 +141,52 @@ relative MIP gaps below 0.001. This is a mathematical smoke, not native
 T1 economic validation. The development workspace lacked CVXPY, Gymnasium
 and the processed T1 dataset, so the end-to-end native runner still needs
 local execution. No result or profit improvement is claimed.
+
+## SOC-aligned extension (14A.1)
+
+The first three-point smoke confounded initial energy with the joint MPC's
+fixed 50% midnight SOC target. Compare two policy teachers:
+- `causal-joint`: unchanged original joint MPC target (protocol 50%).
+- `causal-joint-aligned`: set the soft joint MPC target to the actual SOC
+  entering each delivery day, fixed for that day. No forced reset or hard
+  terminal equality. The original D-1 QP and its 55% terminal target are
+  unchanged in both. The resulting policy is conditioned on its daily
+  starting state; this is not an oracle estimate of the optimal value.
+  Both variants share forecast fits, initial SOC grids, and activation seeds.
+
+`native_daily.csv` now logs the actual starting SOC, MPC target, terminal
+error and D-1 target (where exposed). The extra
+`native_inventory_adjusted_eur` reports cash plus independently valued net
+inventory change, separately from the total-value label. Pooled means
+over origins are also exported in mean_curves.csv and mean_marginal_values.csv.
+
+Run a quick parity/target smoke (six one-day trajectories):
+```powershell
+python experiment14_hierarchical_value/run_14a.py --teachers causal-joint causal-joint-aligned --out outputs/exp14a_aligned_smoke
+```
+
+Four continuous three-day seasonal blocks, 19 initial SOCs at 5 percentage
+point increments, one seed, both teacher policies (152 trajectories, 456
+native delivery-day episodes):
+```powershell
+python experiment14_hierarchical_value/run_14a.py --seasonal --origins-per-season 1 --horizons 3 --soc-step 5 --teachers causal-joint causal-joint-aligned --out outputs/exp14a_aligned_seasonal
+```
+
+For 12 independent one-day curves instead (same number of delivery-day
+episodes, but not continuous):
+```powershell
+python experiment14_hierarchical_value/run_14a.py --seasonal --horizons 1 --soc-step 5 --teachers causal-joint causal-joint-aligned --out outputs/exp14a_aligned_daily
+```
+
+If winter does not have enough earlier eligible training observations,
+the causal runner stops rather than looking ahead. Separate runs can use
+`--seasonal --seasons spring summer autumn` (new directory) or one season
+at a time. The oracle teachers can still run on all seasons independently.
+Before using backed-proxy as a label source, inspect the first smoke's
+solver gaps and native diagnostics; increasing SOC resolution alone
+does not resolve a low-quality MILP incumbent.
+
+All six mathematical/unit tests passed, including mocked native rollout
+verification that the aligned target follows actual SOC carryover on day 2
+and the fixed teacher stays at 50%. End-to-end native verification
+remains to be run with the actual dataset.
