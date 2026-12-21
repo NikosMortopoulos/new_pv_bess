@@ -37,6 +37,13 @@ class StructuralTests(unittest.TestCase):
                          np.full(4,100.),100.,537.5,0.,0.,0.,0,.1,
                          np.full(4,300.),25.,(0,4,0.,0.),backed_trade=True)
 
+    def test_current_tracking_overrides_high_price_incentive(self):
+        bat,grid=plant()
+        q,_=solve_in_day(bat,grid,.25,np.zeros(4),np.full(4,500.),
+                         np.full(4,100.),537.5,537.5,0.,0.,0.,0,.1,
+                         np.zeros(4),25.,current_tracking_interval=(0.,0.))
+        self.assertAlmostEqual(float(q[0]),0.,places=4)
+
     def test_directional_buffer_does_not_require_up_buffer_at_zero_offer(self):
         bat,grid=plant()
         a=DayAheadOptimizedDARBCAgent.__new__(DayAheadOptimizedDARBCAgent)
