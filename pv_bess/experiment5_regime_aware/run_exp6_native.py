@@ -192,7 +192,8 @@ def solve_d1(bat,grid,pv,dam,cap_up_price,cap_dn_price,e0,target,paths,config,ri
 
 
 def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
-                 remaining,value,position,risk,trade=None):
+                 remaining,value,position,risk,trade=None,*,backed_trade=False,
+                 terminal_penalty=TERMINAL_PENALTY,midnight_value=None,diagnostics=None):
     """One joint SIDC/dispatch lookahead, or RT-only with fixed position.
 
     trade=(start,stop,lower,upper), in local horizon coordinates. SIDC writes
@@ -215,33 +216,56 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
         cons += [y>=lower,y<=upper]
         newpos=position+mask*y
         cash=dt/1000.*float(np.sum((id_price-price)*mask))*y
+        if backed_trade:
+            # Back the newly traded NET position, not the adjustment itself.
+            # A buyback is valid even if the battery cannot absorb that volume.
+            # Future activation in this model is nominally zero.
+            cons += [m[lo:hi]-activation[lo:hi] == newpos[lo:hi]]
     # Terms independent of q and y omitted. Actual settlement unchanged.
     obj=dt/1000.*(price@m-risk*cp.norm1(m-activation-newpos))+cash-deg
     emin,emax=bat.soc_min*E,bat.soc_max*E
     eta=float(np.clip(bat.eta_nom,.85,.995)); aux=bat.aux_kw
     sd=1-bat.self_discharge_per_day*dt/24
-    lower=upper=target
-    for _ in range(remaining):
-        lower=max(emin,lower/sd-dt*eta*max(P-cd-aux,0.))
-        upper=min(emax,upper/sd+dt/eta*(max(P-cu,0.)+aux))
-    slack=cp.Variable(2,nonneg=True)
-    cons += [e[-1]+slack[0]>=lower,e[-1]-slack[1]<=upper]
-    obj-=TERMINAL_PENALTY*cp.sum(slack)
+    if midnight_value is None:
+        lower=upper=target
+        for _ in range(remaining):
+            lower=max(emin,lower/sd-dt*eta*max(P-cd-aux,0.))
+            upper=min(emax,upper/sd+dt/eta*(max(P-cu,0.)+aux))
+        slack=cp.Variable(2,nonneg=True)
+        cons += [e[-1]+slack[0]>=lower,e[-1]-slack[1]<=upper]
+        obj-=terminal_penalty*cp.sum(slack)
     if remaining:
         obj+=value*e[-1]
+    elif midnight_value is not None:
+        obj+=midnight_value*e[-1]
     solve_checked(obj,cons)
+    if diagnostics is not None and trade is not None:
+        residual=np.asarray(m.value)[lo:hi]-activation[lo:hi]-np.asarray(newpos.value)[lo:hi]
+        diagnostics["planned_sidc_abs_imbalance_kwh"]=float(dt*np.abs(residual).sum())
     return np.asarray(q.value,float),float(y.value) if y is not None else 0.
 
 
 class PilotAgent(NativeEconomicAgent):
-    def __init__(self,env,fs,cache,library,planner,sidc,informed,value,soc,risk):
+    def __init__(self,env,fs,cache,library,planner,sidc,informed,value,soc,risk,*,
+                 backed_trade=False,horizon_steps=H,terminal_penalty=TERMINAL_PENALTY,
+                 midnight_value=None):
+        if (not isinstance(horizon_steps,int) or not 1<=horizon_steps<=H or
+            not np.isfinite(risk) or risk<0 or not np.isfinite(terminal_penalty) or terminal_penalty<0 or
+            (midnight_value is not None and not np.isfinite(midnight_value))):
+            raise ValueError("Invalid MPC parameters")
         self.library,self.planner,self.sidc,self.risk=library,planner,sidc,risk
+        self.backed_trade=bool(backed_trade)
+        self.horizon_steps=horizon_steps
+        self.terminal_penalty=terminal_penalty
+        self.midnight_value=midnight_value
         super().__init__(env,fs,cache,"D",informed,value,soc)
 
     def reset(self):
         super().reset()
         self.plan_stats={}; self.d1_solves=0; self.id_solves=0; self.id_failures=0
         self.id_abs_kwh=0.; self.scenario_days=[]
+        self.sidc_rejected=0; self.sidc_no_trade_fallback_failures=0
+        self.planned_sidc_abs_imbalance_kwh=0.; self.sidc_plans_checked=0
 
     def _build_d1_plan(self,obs):
         if self.planner=="original":
@@ -280,7 +304,7 @@ class PilotAgent(NativeEconomicAgent):
         target=self._target_slice()
         id_due=bool(self.sidc and mask[1]>.5 and target.start<target.stop)
         if t%2==0 or id_due:
-            end=min(L,max(t+H,target.stop if id_due else t))
+            end=min(L,max(t+self.horizon_steps,target.stop if id_due else t))
             n=end-t; context=self._day_ahead_context_chunks(obs)
             pv=np.maximum(context[t:end,0].copy(),0.); pv[0]=max(x[2],0.)
             # Stage-2 cutoff T-70 retained for imbalance signal. D-1 never sees
@@ -297,17 +321,35 @@ class PilotAgent(NativeEconomicAgent):
                 pos[target.start-t:target.stop-t]=self._day_ahead_schedule[target]
                 trade=(target.start-t,target.stop-t,lo,hi)
                 self.id_solves+=1
+            diagnostics={}
             try:
                 self.plan,y=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
                     pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
-                    cu,cd,a,L-end,self.value,pos,self.risk,trade)
+                    cu,cd,a,L-end,self.value,pos,self.risk,trade,
+                    backed_trade=self.backed_trade,terminal_penalty=self.terminal_penalty,
+                    midnight_value=self.midnight_value,diagnostics=diagnostics)
                 self.plan_gate=t
+                if id_due:
+                    self.planned_sidc_abs_imbalance_kwh+=diagnostics["planned_sidc_abs_imbalance_kwh"]
+                    self.sidc_plans_checked+=1
                 if id_due:
                     action["intraday"]=self._clip_intraday(np.array([y],np.float32))
                     self.id_abs_kwh+=abs(float(action["intraday"][0]))*(target.stop-target.start)*self.dt_hours
             except (RuntimeError,cp.error.SolverError):
                 self.solve_failures+=1; self.id_failures+=int(id_due)
                 self.plan=np.empty(0); self.plan_gate=t
+                if id_due and self.backed_trade:
+                    # No unbacked transaction is emitted; re-optimize dispatch
+                    # against the existing commercial position instead.
+                    self.sidc_rejected+=1
+                    action["intraday"]=self._clip_intraday(np.array([0.],np.float32))
+                    try:
+                        self.plan,_=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
+                            pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
+                            cu,cd,a,L-end,self.value,pos,self.risk,None,
+                            terminal_penalty=self.terminal_penalty,midnight_value=self.midnight_value)
+                    except (RuntimeError,cp.error.SolverError):
+                        self.sidc_no_trade_fallback_failures+=1
         idx=t-self.plan_gate
         if not 0<=idx<len(self.plan):
             # Zero base is explicit fallback, not an unreported alternate optimizer.
