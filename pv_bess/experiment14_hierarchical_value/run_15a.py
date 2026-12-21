@@ -1,0 +1,281 @@
+"""Experiment 15A: learn relative midnight continuation curves from causal rollouts.
+
+No learned controller is deployed by this experiment. Train March-July; validate
+August-September; never use October-December or protocol held-out days.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+from pathlib import Path
+import subprocess
+import sys
+import numpy as np
+import pandas as pd
+
+ROOT=Path(__file__).resolve().parents[1]
+sys.path.insert(0,str(ROOT))
+sys.path.insert(0,str(ROOT/"experiment5_regime_aware"))
+from run_14a import native_rollout, select_window, write_json, file_hash
+from pv_bess_gym.benchmark.tasks import load_protocol, make_task_env, split_days
+from features_stage2 import VintageFeatureSpace
+from run_baseline_seasonal_audit import fit_for_block
+from run_exp8_joint import cache_day
+from run_exp6_native import PilotAgent
+from imbalance_downside import fit_training_spreads, downside_statistics, directional_penalties
+
+TEACHERS=("causal-joint-downside-risk","causal-joint-rt-all","causal-joint-cf-redistribute")
+CONTEXTS=("midnight_t70","early48h")
+MONTHS=(3,4,5,6,7,8,9)
+
+
+def select_origins(env,proto,horizon,train_count,val_count):
+    """Fixed calendar sampling; disjoint consecutive-day windows per split."""
+    result=[]
+    for month in MONTHS:
+        split="train" if month<=7 else "validation"
+        pool=set(split_days(env,split,proto))
+        candidates=[]
+        last_end=None
+        for day in sorted(pool):
+            date=dt.date.fromisoformat(str(env.day_date(day)))
+            if date.month!=month or (last_end is not None and date<=last_end):
+                continue
+            try:
+                days=select_window(env,date.isoformat(),horizon)
+            except ValueError:
+                continue
+            if not all(d in pool and dt.date.fromisoformat(str(env.day_date(d))).month==month for d in days):
+                continue
+            candidates.append((date.isoformat(),days))
+            last_end=date+dt.timedelta(days=horizon-1)
+        count=train_count if split=="train" else val_count
+        if len(candidates)<count:
+            raise RuntimeError(f"Too few disjoint eligible windows for month {month}: {len(candidates)} < {count}")
+        for i in np.linspace(0,len(candidates)-1,count,dtype=int):
+            date,days=candidates[i]
+            result.append(dict(origin=date,month=month,split=split,days=days))
+    return result
+
+
+def summarize_visible(values,prefix):
+    """Publication-gated forecast summaries. Missing is not zero."""
+    a=np.asarray(values,float)
+    result={prefix+"_coverage":float(np.isfinite(a).mean())}
+    def mean(x):
+        x=x[np.isfinite(x)]
+        return float(x.mean()) if len(x) else np.nan
+    f=a[np.isfinite(a)]
+    result.update({prefix+"_mean":mean(a),prefix+"_std":float(f.std()) if len(f) else np.nan,
+                   prefix+"_min":float(f.min()) if len(f) else np.nan,
+                   prefix+"_max":float(f.max()) if len(f) else np.nan})
+    for i,chunk in enumerate(np.array_split(a,4)):
+        result[f"{prefix}_q{i}"]=mean(chunk)
+    return result
+
+
+def context_row(fs,env,day,kind):
+    """Only ask Stage 2 vintage selectors for values published by cutoff.
+
+    early48h is a conservative earlier-information diagnostic, not yet
+    the exact D-1 control timestamp for a prior delivery day's terminal.
+    """
+    s=int(env.day_start_index(day)); absolute=s+np.arange(fs.L)
+    start=fs._delivery_ts[s]
+    cutoff=(start-pd.Timedelta(hours=48) if kind=="early48h"
+            else fs.decision_time(s,0))
+    date=dt.date.fromisoformat(str(env.day_date(day)))
+    angle=2*np.pi*(date.timetuple().tm_yday-1)/365
+    out=dict(doy_sin=float(np.sin(angle)),doy_cos=float(np.cos(angle)),
+             weekend=float(date.weekday()>=5))
+    for name,val in zip(("dam","cup","cdn","id_spread"),fs._market_values(absolute,cutoff)):
+        out.update(summarize_visible(val,name))
+    out.update(summarize_visible(fs._pv_values(absolute,cutoff),"pv"))
+    # Same delivery-slot lags: only market values that have publication sidecars.
+    for lag in (3,7):
+        ix=absolute-lag*fs.L
+        a=np.full(fs.L,np.nan) if ix[0]<0 else fs._market_values(ix,cutoff)[0]
+        out.update(summarize_visible(a,f"dam_lag{lag}"))
+    return dict(origin=str(env.day_date(day)),context=kind,cutoff=str(cutoff),**out)
+
+
+def fit_ridge_curve(X,Y,alpha):
+    """One regularized multi-output relative-value curve per information vintage.
+
+    Impute and standardize from training origins only. Each output is a SOC knot.
+    No enforced monotonicity: charging headroom can have positive value.
+    """
+    X=np.asarray(X,float); Y=np.asarray(Y,float)
+    if X.ndim!=2 or Y.ndim!=2 or len(X)!=len(Y) or len(X)<2 or not np.isfinite(Y).all() or alpha<=0:
+        raise ValueError("Invalid training matrix")
+    median=np.array([np.median(c[np.isfinite(c)]) if np.isfinite(c).any() else 0. for c in X.T])
+    X=np.where(np.isfinite(X),X,median)
+    mean=X.mean(axis=0); scale=X.std(axis=0); scale[scale<1e-10]=1.
+    Z=(X-mean)/scale; intercept=Y.mean(axis=0)
+    # Dual ridge: cheaper for few independent dates and many features.
+    coef=Z.T@np.linalg.solve(Z@Z.T+alpha*np.eye(len(Z)),Y-intercept)
+    return dict(median=median.tolist(),mean=mean.tolist(),scale=scale.tolist(),
+                intercept=intercept.tolist(),coef=coef.tolist(),alpha=float(alpha))
+
+
+def predict_curve(model,X,ref_index):
+    X=np.asarray(X,float); median=np.asarray(model["median"])
+    Z=(np.where(np.isfinite(X),X,median)-np.asarray(model["mean"]))/np.asarray(model["scale"])
+    Y=np.asarray(model["intercept"])+Z@np.asarray(model["coef"])
+    return Y-Y[:,ref_index,None]
+
+
+def fit_and_evaluate(labels,contexts,socs,capacity,alpha,salvage,out):
+    # Average common-seed relative labels per origin; do not treat SOC/seed
+    # replicates as independent dates.
+    y=labels.groupby(["origin","split","initial_soc"])["relative_value_eur"].mean().unstack()
+    y=y.reindex(columns=socs)
+    if y.isna().any().any():
+        raise RuntimeError("Incomplete SOC curve")
+    ref=int(np.flatnonzero(np.isclose(socs,.5))[0])
+    rows=[]; slopes=[]; metrics=[]; models={}
+    for kind in CONTEXTS:
+        c=contexts[contexts.context==kind].set_index("origin")
+        cols=[col for col in c.columns if col not in ("context","cutoff")]
+        X=c.loc[y.index.get_level_values("origin"),cols].to_numpy(float)
+        Y=y.to_numpy(float); train=y.index.get_level_values("split")=="train"; val=~train
+        model=fit_ridge_curve(X[train],Y[train],alpha)
+        model.update(feature_names=cols,soc_knots=list(socs),reference_soc=.5,
+                     energy_capacity_kwh=capacity,context=kind,teacher=str(labels.teacher.iloc[0]),
+                     horizon_days=int(labels.horizon_days.iloc[0]),seed_terminal_eur_kwh=salvage)
+        models[kind]=model
+        preds={"ridge":predict_curve(model,X,ref),
+               "mean_curve":np.broadcast_to(Y[train].mean(axis=0),Y.shape),
+               "linear_salvage":np.broadcast_to(salvage*capacity*(np.asarray(socs)-.5),Y.shape)}
+        for name,P in preds.items():
+            for split,mask in (("train",train),("validation",val)):
+                error=P[mask]-Y[mask]
+                nonref=np.arange(len(socs))!=ref
+                ds=np.diff(np.asarray(socs))*capacity
+                actual_slope=np.diff(Y[mask],axis=1)/ds
+                pred_slope=np.diff(P[mask],axis=1)/ds
+                metrics.append(dict(context=kind,model=name,split=split,n_origins=int(mask.sum()),
+                    relative_mae_eur=float(np.abs(error[:,nonref]).mean()),
+                    relative_rmse_eur=float(np.sqrt((error[:,nonref]**2).mean())),
+                    marginal_mae_eur_kwh=float(np.abs(pred_slope-actual_slope).mean()),
+                    marginal_sign_accuracy=float((np.sign(pred_slope)==np.sign(actual_slope)).mean())))
+            for i,(date,split) in enumerate(y.index):
+                for j,soc in enumerate(socs):
+                    rows.append(dict(context=kind,model=name,origin=date,split=split,initial_soc=soc,
+                        actual_relative_eur=Y[i,j],predicted_relative_eur=P[i,j]))
+                for j,(lo,hi) in enumerate(zip(socs[:-1],socs[1:])):
+                    de=(hi-lo)*capacity
+                    a=(Y[i,j+1]-Y[i,j])/de; b=(P[i,j+1]-P[i,j])/de
+                    slopes.append(dict(context=kind,model=name,origin=date,split=split,
+                        soc_left=lo,soc_right=hi,actual_net_energy_value_eur_kwh=a,
+                        predicted_net_energy_value_eur_kwh=b,
+                        predicted_preferred_direction="more_stored_energy" if b>0 else "more_empty_space" if b<0 else "neutral"))
+    write_json(out/"models.json",models)
+    pd.DataFrame(rows).to_csv(out/"predictions.csv",index=False)
+    pd.DataFrame(slopes).to_csv(out/"marginal_predictions.csv",index=False)
+    m=pd.DataFrame(metrics);m.to_csv(out/"metrics.csv",index=False)
+    print(m[m.split=="validation"].to_string(index=False),flush=True)
+
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--teacher",choices=TEACHERS,default=TEACHERS[0])
+    p.add_argument("--horizon",type=int,choices=[1,2,3],default=2)
+    p.add_argument("--train-per-month",type=int,default=4)
+    p.add_argument("--val-per-month",type=int,default=4)
+    p.add_argument("--soc-grid",type=float,nargs="+",default=[.05,.2,.35,.5,.65,.8,.95])
+    p.add_argument("--seeds",type=int,default=1)
+    p.add_argument("--degradation-eur-mwh",type=float,default=20.)
+    p.add_argument("--seed-terminal-eur-kwh",type=float,default=.10626)
+    p.add_argument("--ridge-alpha",type=float,default=20.)
+    p.add_argument("--xlsx",type=Path,default=ROOT/"data/manakidis/System_Imbalance_Forecasting_Sensitivity_Analysis_Data_2025.xlsx")
+    p.add_argument("--smoke",action="store_true",help="One origin/month, three SOCs, one delivery day; pipeline test only")
+    args=p.parse_args()
+    if args.smoke:
+        args.train_per_month=args.val_per_month=args.horizon=1
+        args.soc_grid=[.05,.5,.95]
+    socs=sorted(set(args.soc_grid))
+    if (len(socs)<3 or not np.isfinite(socs).all() or .5 not in socs or
+        min(args.train_per_month,args.val_per_month,args.seeds)<1 or
+        not np.isfinite([args.degradation_eur_mwh,args.seed_terminal_eur_kwh,args.ridge_alpha]).all() or
+        min(args.degradation_eur_mwh,args.seed_terminal_eur_kwh)<0 or args.ridge_alpha<=0):
+        p.error("Invalid SOC, counts, degradation or model parameters")
+    proto=load_protocol(ROOT/"configs/journal.yaml")
+    env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=args.degradation_eur_mwh)
+    bat=env.plant.battery
+    if not bat.soc_min<=socs[0]<=socs[-1]<=bat.soc_max or env.episode_len!=96:
+        p.error("SOC outside native limits or unexpected episode length")
+    seeds=proto["episode"]["activation_seeds"][:args.seeds]
+    if len(seeds)!=args.seeds: p.error("Not enough activation seeds")
+    fs=VintageFeatureSpace(env,96,args.xlsx)
+    origins=select_origins(env,proto,args.horizon,args.train_per_month,args.val_per_month)
+    excluded={d for r in origins for d in r["days"]}
+    args.out.mkdir(parents=True,exist_ok=False)
+    try: commit=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()
+    except (OSError,subprocess.CalledProcessError): commit=None
+    meta=dict(complete=False,commit=commit,teacher=args.teacher,origins=origins,soc_grid=socs,
+        seeds=seeds,horizon_days=args.horizon,degradation_eur_mwh=args.degradation_eur_mwh,
+        seed_terminal_eur_kwh=args.seed_terminal_eur_kwh,midnight_context="T-70min publication gated",
+        early_context="48h before delivery day; diagnostic, not exact D1 gate",
+        label="realized native cash over consecutive days + linear tail salvage; relative to SOC .5 under same seed/origin; no initial energy subtraction",
+        teacher_policy="linear seed terminal reward in original D1 and in-day MPC; learned models not deployed",
+        protocol_sha256=file_hash(ROOT/"configs/journal.yaml"),workbook_sha256=file_hash(args.xlsx),
+        fit={})
+    write_json(args.out/"manifest.json",meta)
+    features=[]; rows=[]
+    for month in MONTHS:
+        block=[r for r in origins if r["month"]==month]
+        days=sorted({d for r in block for d in r["days"]})
+        clf,delta,value,fit_meta=fit_for_block(env,fs,proto,days,excluded)
+        meta["fit"][str(month)]=fit_meta
+        regime_trace={}
+        caches={d:cache_day(fs,clf,delta,env,d,regime_trace=regime_trace) for d in days}
+        train_set=set(fit_meta["train_dates"])
+        train=[d for d in sorted(split_days(env,"train",proto)) if env.day_date(d) in train_set]
+        if len(train)!=len(train_set): raise RuntimeError("Teacher training split mismatch")
+        samples=fit_training_spreads(fs,train,env.day_start_index)
+        risk_cache={}
+        for cache in caches.values():
+            for key,(dam,_) in cache.items():
+                probs=regime_trace[key]; stats=downside_statistics(dam[:len(probs)],probs,samples)
+                risk_cache[key]=(stats,directional_penalties(stats,25.,25.,1.))
+        def agent_for(day,incoming_soc):
+            informed=args.teacher!="causal-joint-rt-all"
+            a=PilotAgent(env,fs,caches[day],[],"original",True,True,value,.5,25.,
+                backed_trade=True,rt_tracking="all",imbalance_reward=not informed,
+                downside_cache=risk_cache if informed else None,
+                counterfactual=args.teacher=="causal-joint-cf-redistribute",
+                midnight_value=args.seed_terminal_eur_kwh)
+            a.config.reserve_buffer_mode="proportional"
+            a.config.terminal_energy_value_eur_per_kwh=args.seed_terminal_eur_kwh
+            a.config.throughput_penalty_eur_mwh+=args.degradation_eur_mwh
+            return a
+        for r in block:
+            for kind in CONTEXTS:
+                features.append(context_row(fs,env,r["days"][0],kind))
+            for seed in seeds:
+                group=[]
+                for soc in socs:
+                    folder=args.out/"runs"/r["origin"]/f"seed{seed}_soc{soc:g}"
+                    folder.mkdir(parents=True,exist_ok=False)
+                    result=native_rollout(env,r["days"],seed,soc,agent_for,folder)
+                    raw=result["native_cash_eur"]+args.seed_terminal_eur_kwh*bat.e_max_kwh*result["native_final_soc"]
+                    group.append(dict(origin=r["origin"],split=r["split"],teacher=args.teacher,
+                        horizon_days=args.horizon,activation_seed=seed,initial_soc=soc,
+                        initial_energy_kwh=soc*bat.e_max_kwh,total_value_eur=raw,**result))
+                ref=next(q["total_value_eur"] for q in group if q["initial_soc"]==.5)
+                for q in group:
+                    q["relative_value_eur"]=q["total_value_eur"]-ref
+                    print(f"{r['split']} {r['origin']} seed={seed} SOC={q['initial_soc']:.2f} relative={q['relative_value_eur']:.2f}",flush=True)
+                rows.extend(group)
+                pd.DataFrame(rows).to_csv(args.out/"labels.csv",index=False)
+                pd.DataFrame(features).to_csv(args.out/"contexts.csv",index=False)
+        write_json(args.out/"manifest.json",meta)
+    fit_and_evaluate(pd.DataFrame(rows),pd.DataFrame(features),socs,bat.e_max_kwh,args.ridge_alpha,args.seed_terminal_eur_kwh,args.out)
+    meta.update(complete=True,points=len(rows));write_json(args.out/"manifest.json",meta)
+
+
+if __name__=="__main__":
+    main()
