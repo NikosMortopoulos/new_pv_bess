@@ -22,6 +22,7 @@ from run_stage3_skill import eligible_days
 from run_mpc_horizons import fit_lookahead_regime,signal,FORECAST_STEPS
 from run_approach_a import FROZEN_WEIGHT,paired_block_ci
 from run_native_mpc import NativeEconomicAgent,meter_constraints,observed_activation_kw,TERMINAL_PENALTY
+from rt_tracking import meter_kw, reserve_feasible_interval, minimum_imbalance_interval
 
 ROOT=Path(__file__).resolve().parent.parent
 H=32
@@ -193,7 +194,8 @@ def solve_d1(bat,grid,pv,dam,cap_up_price,cap_dn_price,e0,target,paths,config,ri
 
 def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
                  remaining,value,position,risk,trade=None,*,backed_trade=False,
-                 terminal_penalty=TERMINAL_PENALTY,midnight_value=None,diagnostics=None):
+                 terminal_penalty=TERMINAL_PENALTY,midnight_value=None,diagnostics=None,
+                 current_tracking_interval=None):
     """One joint SIDC/dispatch lookahead, or RT-only with fixed position.
 
     trade=(start,stop,lower,upper), in local horizon coordinates. SIDC writes
@@ -206,6 +208,12 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
     position=np.asarray(position,float)
     if position.shape!=(n,):
         raise ValueError("Position horizon mismatch")
+    if current_tracking_interval is not None:
+        qlo,qhi=current_tracking_interval
+        if not np.isfinite([qlo,qhi]).all() or qlo>qhi:
+            raise ValueError("Invalid current RT tracking interval")
+        # Minimum current-slot imbalance is fixed before deciding future trades.
+        cons += [q[0]>=qlo,q[0]<=qhi]
     y=None; newpos=position; cash=0.
     if trade is not None:
         lo,hi,lower,upper=trade
@@ -248,7 +256,10 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
 class PilotAgent(NativeEconomicAgent):
     def __init__(self,env,fs,cache,library,planner,sidc,informed,value,soc,risk,*,
                  backed_trade=False,horizon_steps=H,terminal_penalty=TERMINAL_PENALTY,
-                 midnight_value=None):
+                 midnight_value=None,rt_tracking="off"):
+        if rt_tracking not in ("off","gate","all"):
+            raise ValueError("Invalid RT tracking mode")
+        self.rt_tracking=rt_tracking
         if (not isinstance(horizon_steps,int) or not 1<=horizon_steps<=H or
             not np.isfinite(risk) or risk<0 or not np.isfinite(terminal_penalty) or terminal_penalty<0 or
             (midnight_value is not None and not np.isfinite(midnight_value))):
@@ -266,6 +277,10 @@ class PilotAgent(NativeEconomicAgent):
         self.id_abs_kwh=0.; self.scenario_days=[]
         self.sidc_rejected=0; self.sidc_no_trade_fallback_failures=0
         self.planned_sidc_abs_imbalance_kwh=0.; self.sidc_plans_checked=0
+        self.rt_tracking_steps=0; self.rt_tracking_corrections=0; self.rt_priority_conflicts=0
+        self.rt_min_abs_imbalance_kwh=0.; self.rt_pre_projection_abs_imbalance_kwh=0.
+        self.rt_post_projection_abs_imbalance_kwh=0.; self.rt_projection_kwh=0.
+        self.rt_tracking_records=[]
 
     def _build_d1_plan(self,obs):
         if self.planner=="original":
@@ -303,7 +318,31 @@ class PilotAgent(NativeEconomicAgent):
         a=observed_activation_kw(self.env,x,cu,cd)
         target=self._target_slice()
         id_due=bool(self.sidc and mask[1]>.5 and target.start<target.stop)
-        if t%2==0 or id_due:
+        reopt=(t%2==0 or id_due)
+        tracking_due=(self.rt_tracking=="all" or (self.rt_tracking=="gate" and reopt))
+        current_interval=None
+        if tracking_due:
+            # Native instantaneous feasible set (not nominal horizon efficiency).
+            dis,ch=self.env.battery.directional_limits_kw()
+            if self.env.battery.energy_limited_power:
+                ed,ec=self.env.battery.energy_limits_kw(self.dt_hours)
+                dis,ch=min(dis,ed),min(ch,ec)
+            rating=self.battery_cfg.p_pcs_kw
+            alo=float(self.action_space["real_time"].low[0]); ahi=float(self.action_space["real_time"].high[0])
+            slo,shi,conflict=reserve_feasible_interval(dis,ch,a,rating,cu,cd,alo,ahi)
+            # Avoid requesting battery charging from energy beyond the PCC import cap.
+            pv_now=max(float(x[2]),0.)
+            import_cap=self.grid_cfg.import_cap_kw if self.grid_cfg.allow_import else 0.
+            import_lo=-import_cap-pv_now-a
+            if import_lo>shi:
+                slo=shi; conflict=True
+            else:
+                slo=max(slo,import_lo)
+            scheduled=float(self._day_ahead_schedule[t]+self.env.id_adjustment_profile_kw[t])
+            qlo,qhi,min_imb=minimum_imbalance_interval(pv_now,a,scheduled,slo,shi,self.grid_cfg)
+            current_interval=(qlo,qhi)
+            self.rt_priority_conflicts+=int(conflict)
+        if reopt:
             end=min(L,max(t+self.horizon_steps,target.stop if id_due else t))
             n=end-t; context=self._day_ahead_context_chunks(obs)
             pv=np.maximum(context[t:end,0].copy(),0.); pv[0]=max(x[2],0.)
@@ -327,7 +366,8 @@ class PilotAgent(NativeEconomicAgent):
                     pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
                     cu,cd,a,L-end,self.value,pos,self.risk,trade,
                     backed_trade=self.backed_trade,terminal_penalty=self.terminal_penalty,
-                    midnight_value=self.midnight_value,diagnostics=diagnostics)
+                    midnight_value=self.midnight_value,diagnostics=diagnostics,
+                    current_tracking_interval=current_interval)
                 self.plan_gate=t
                 if id_due:
                     self.planned_sidc_abs_imbalance_kwh+=diagnostics["planned_sidc_abs_imbalance_kwh"]
@@ -347,7 +387,8 @@ class PilotAgent(NativeEconomicAgent):
                         self.plan,_=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
                             pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
                             cu,cd,a,L-end,self.value,pos,self.risk,None,
-                            terminal_penalty=self.terminal_penalty,midnight_value=self.midnight_value)
+                            terminal_penalty=self.terminal_penalty,midnight_value=self.midnight_value,
+                            current_tracking_interval=current_interval)
                     except (RuntimeError,cp.error.SolverError):
                         self.sidc_no_trade_fallback_failures+=1
         idx=t-self.plan_gate
@@ -369,6 +410,26 @@ class PilotAgent(NativeEconomicAgent):
             self.guard_infeasible+=1
             applied=float(np.clip(np.clip(q,-ch-a,dis-a),lo,hi))
         self.guard_interventions+=int(abs(applied-q)>1e-5)
+        if tracking_due:
+            # Apply again using the observed slot, including between MPC solves
+            # and after a failed horizon optimization. Keep economic tie-break
+            # inside the set of minimum-imbalance commands.
+            pre=applied
+            applied=float(np.clip(applied,*current_interval))
+            pre_imb=abs(meter_kw(pv_now,pre,a,self.grid_cfg)-scheduled-a)
+            post_imb=abs(meter_kw(pv_now,applied,a,self.grid_cfg)-scheduled-a)
+            dt=self.dt_hours
+            self.rt_tracking_steps+=1
+            self.rt_tracking_corrections+=int(abs(applied-pre)>1e-5)
+            self.rt_min_abs_imbalance_kwh+=dt*min_imb
+            self.rt_pre_projection_abs_imbalance_kwh+=dt*pre_imb
+            self.rt_post_projection_abs_imbalance_kwh+=dt*post_imb
+            self.rt_projection_kwh+=dt*abs(applied-pre)
+            self.rt_tracking_records.append(dict(t=t,reopt=reopt,scheduled_kw=scheduled,
+                pv_kw=pv_now,activation_kw=a,feasible_lo_kw=slo,feasible_hi_kw=shi,
+                optimal_lo_kw=qlo,optimal_hi_kw=qhi,priority_conflict=bool(conflict),
+                pre_projection_kw=pre,applied_kw=applied,min_abs_imbalance_kwh=dt*min_imb,
+                pre_abs_imbalance_kwh=dt*pre_imb,post_abs_imbalance_kwh=dt*post_imb))
         action["real_time"]=self._clip_low_level(applied)
         return action
 
