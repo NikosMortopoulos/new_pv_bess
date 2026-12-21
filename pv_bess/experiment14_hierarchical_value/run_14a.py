@@ -209,6 +209,44 @@ def one_point(env, days, seed, soc, teacher, salvage, folder, args, agent_for=No
     return result
 
 
+def fixed_soc_tables(rows, out):
+    """Fixed initial inventory comparisons; no marginal-value fitting."""
+    df=pd.DataFrame(rows)
+    metrics=["native_cash_eur","native_inventory_adjusted_eur",
+             "inventory_adjustment_eur","native_abs_imbalance_kwh",
+             "native_imbalance_eur","native_shortfall_mwh","native_throughput_kwh",
+             "native_curtailed_kwh","native_solve_failures","native_violation_kw_sum"]
+    metrics=[m for m in metrics if m in df]
+    df["inventory_adjustment_eur"]=df["native_inventory_adjusted_eur"]-df["native_cash_eur"]
+    if "inventory_adjustment_eur" not in metrics:
+        metrics.append("inventory_adjustment_eur")
+    groups=["horizon_days","activation_seed","teacher","salvage_eur_kwh","initial_soc"]
+    def summarize(keys):
+        g=df.groupby(keys,sort=False,dropna=False)
+        out=g.agg(n_episodes=("origin","size"), mean_final_soc=("native_final_soc","mean")).reset_index()
+        for m in metrics:
+            out=out.merge(g[m].sum().rename("total_"+m).reset_index(),on=keys,validate="one_to_one")
+        out["simulated_days"]=out["n_episodes"]*out["horizon_days"]
+        for m in metrics:
+            out[m+"_per_day"]=out["total_"+m]/out["simulated_days"]
+        return out
+    summarize(groups).to_csv(out/"controller_summary.csv",index=False)
+    summarize(["season",*groups]).to_csv(out/"seasonal_summary.csv",index=False)
+    pair_keys=["season","origin","horizon_days","activation_seed","salvage_eur_kwh","initial_soc"]
+    paired=[]
+    for baseline in ORIGINAL_BENCHMARKS:
+        ref=df.loc[df.teacher==baseline,pair_keys+metrics]
+        if ref.empty:
+            continue
+        p=df.merge(ref,on=pair_keys,suffixes=("","_benchmark"),validate="many_to_one")
+        p["benchmark"]=baseline
+        for m in metrics:
+            p["delta_"+m]=p[m]-p[m+"_benchmark"]
+        paired.append(p[p.teacher!=baseline][pair_keys+["teacher","benchmark"]+["delta_"+m for m in metrics]])
+    if paired:
+        pd.concat(paired,ignore_index=True).to_csv(out/"paired_vs_original.csv",index=False)
+
+
 def plots(curves, slopes, out):
     import matplotlib
     matplotlib.use("Agg")
@@ -248,6 +286,7 @@ def main():
     p.add_argument("--horizons",type=int,nargs="+",default=[1])
     grid=p.add_mutually_exclusive_group()
     grid.add_argument("--soc-grid",type=float,nargs="+",default=None)
+    grid.add_argument("--fixed-soc",type=float,help="Single initial SOC for controller benchmarking; skips marginal curves")
     grid.add_argument("--soc-step",type=int,choices=[1,5,15,45],help="Grid step in percentage points, from SOC 0.05 to 0.95 including 0.50")
     p.add_argument("--teachers",nargs="+",choices=TEACHERS,default=["oracle-deliver","backed-proxy","causal-joint"])
     p.add_argument("--salvage",type=float,nargs="+",default=[.10626],help="EUR/kWh terminal salvage; policy evaluated ex post, not reoptimized")
@@ -286,10 +325,15 @@ def main():
         p.error("--seasons requires --seasonal")
     if args.seasons is not None and len(set(args.seasons))!=len(args.seasons):
         p.error("Duplicate seasons")
-    socs=([i/100 for i in range(5,96,args.soc_step)] if args.soc_step else
-          sorted(set(args.soc_grid or [.05,.5,.95])))
-    if len(socs)<2 or not np.isfinite(socs).all() or not any(np.isclose(socs,.5)):
-        p.error("SOC grid requires at least two finite distinct points including 0.5")
+    if args.fixed_soc is not None:
+        socs=[args.fixed_soc]
+        if not np.isfinite(socs).all():
+            p.error("Fixed SOC must be finite")
+    else:
+        socs=([i/100 for i in range(5,96,args.soc_step)] if args.soc_step else
+              sorted(set(args.soc_grid or [.05,.5,.95])))
+        if len(socs)<2 or not np.isfinite(socs).all() or not any(np.isclose(socs,.5)):
+            p.error("SOC grid requires at least two finite distinct points including 0.5")
     from pv_bess_gym.benchmark.tasks import load_protocol,make_task_env
     proto=load_protocol(ROOT/"configs/journal.yaml")
     signals=ROOT/proto["data"]["signals"]
@@ -316,6 +360,9 @@ def main():
     except (OSError,subprocess.CalledProcessError): commit=None
     meta=dict(complete=False,commit=commit,task="T1-Nominal",origins=origins,
         horizons=args.horizons,soc_grid=socs,teachers=args.teachers,seeds=seeds,salvage=args.salvage,
+        evaluation_mode="fixed_soc" if args.fixed_soc is not None else "opportunity_curve",
+        inventory_scoring="native cash plus common salvage EUR/kWh times (terminal minus initial battery energy); not realized settlement",
+        day_reset="each origin starts at requested SOC; carry only within multi-day horizon",
         delivery_epsilon_kwh=args.delivery_epsilon,solver_time_limit_s=args.time_limit,mip_gap=args.mip_gap,
         upper_bound_scope="solver bound for each teacher optimization only; strict delivery conditional; backed proxy not native upper bound",
         causal_salvage="ex-post scoring only; optional structural policy terminal rewards are separately configured",
@@ -400,7 +447,14 @@ def main():
                                 r=one_point(env,days,seed,soc,teacher,salvage,folder,args,agent_for)
                                 rows.append({**key,**r})
                                 pd.DataFrame(rows).to_csv(args.out/"points.csv",index=False)
-                                print(f"{season} {o} {h}d {teacher} seed={seed} SOC={soc:.2f} value={r['value_eur']:.2f} native={r['native_value_eur']:.2f}",flush=True)
+                                if args.fixed_soc is not None:
+                                    print(f"{season} {o} {h}d {teacher} seed={seed} cash={r['native_cash_eur']:.2f} adjusted={r['native_inventory_adjusted_eur']:.2f} end_SOC={r['native_final_soc']:.3f} abs_imb_kWh={r['native_abs_imbalance_kwh']:.2f}",flush=True)
+                                else:
+                                    print(f"{season} {o} {h}d {teacher} seed={seed} SOC={soc:.2f} value={r['value_eur']:.2f} native={r['native_value_eur']:.2f}",flush=True)
+    if args.fixed_soc is not None:
+        fixed_soc_tables(rows,args.out)
+        meta.update(complete=True,points=len(rows));write_json(args.out/"manifest.json",meta)
+        return
     curves,slopes=curve_tables(rows)
     curves.to_csv(args.out/"curves.csv",index=False)
     slopes.to_csv(args.out/"marginal_values.csv",index=False)
