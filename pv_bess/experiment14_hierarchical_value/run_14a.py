@@ -19,7 +19,9 @@ from oracle_teacher import solve_inventory_oracle
 STARTS = dict(winter="2025-02-20", spring="2025-05-15",
               summer="2025-08-01", autumn="2025-09-15")
 TEST_CUTOFF = "2025-10-01"
-RT_TEACHERS = {"causal-joint-rt-gate":"gate", "causal-joint-rt-all":"all"}
+DOWNSIDE_TEACHER = "causal-joint-downside-risk"
+NO_REWARD_TEACHERS = ("causal-joint-no-imb-reward", DOWNSIDE_TEACHER)
+RT_TEACHERS = {"causal-joint-rt-gate":"gate", "causal-joint-rt-all":"all", **{t:"all" for t in NO_REWARD_TEACHERS}}
 STRUCTURAL_TEACHERS = ("causal-joint-backed", "causal-joint-buffer", "causal-joint-both", *RT_TEACHERS)
 RT_COUNTERS = ("rt_tracking_steps","rt_tracking_corrections","rt_priority_conflicts",
                "rt_min_abs_imbalance_kwh","rt_pre_projection_abs_imbalance_kwh",
@@ -142,6 +144,9 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
             mask=trace["rt_min_abs_imbalance_kwh"].notna()
             r["rt_actual_abs_imbalance_kwh"]=float(trace.loc[mask,"absolute_imbalance_kwh"].sum())
             r["rt_actual_minus_min_abs_imbalance_kwh"]=float((trace.loc[mask,"absolute_imbalance_kwh"]-trace.loc[mask,"rt_min_abs_imbalance_kwh"]).sum())
+        risk_records=getattr(agent,"imbalance_risk_records",[])
+        if risk_records:
+            pd.DataFrame(risk_records).to_csv(folder/f"imbalance_risk_{i+1}.csv",index=False)
         daily.append(r)
         trace.to_csv(folder/f"native_steps_{i+1}.csv",index=False)
     pd.DataFrame(daily).to_csv(folder/"native_daily.csv",index=False)
@@ -255,6 +260,8 @@ def main():
     p.add_argument("--no-original-benchmarks",action="store_true",
                    help="Skip automatic original repository baselines for a research-controller run")
     p.add_argument("--mpc-risk",type=float,default=25.,help="For structural variants only; EUR/MWh")
+    p.add_argument("--downside-prob-weight",type=float,default=25.,help="EUR/MWh times probability of settlement loss")
+    p.add_argument("--downside-severity-weight",type=float,default=1.,help="Multiplier on expected loss EUR/MWh")
     p.add_argument("--mpc-horizon",type=int,default=32,help="For structural variants only; steps, extended to current SIDC delivery block")
     p.add_argument("--d1-terminal-value",type=float,default=None,help="Optional linear EUR/kWh D1 terminal reward for structural variants")
     p.add_argument("--midnight-value",type=float,default=None,help="Optional linear EUR/kWh MPC midnight reward for structural variants")
@@ -271,6 +278,10 @@ def main():
         or not np.isfinite(args.mpc_terminal_penalty) or args.mpc_terminal_penalty<0
         or any(v is not None and not np.isfinite(v) for v in (args.d1_terminal_value,args.midnight_value))):
         p.error("Invalid structural MPC parameters")
+    if (not np.isfinite([args.downside_prob_weight,args.downside_severity_weight]).all()
+        or min(args.downside_prob_weight,args.downside_severity_weight)<0
+        or (any(t in NO_REWARD_TEACHERS for t in args.teachers) and args.mpc_risk<=0)):
+        p.error("No-reward MPC needs positive base risk and nonnegative finite downside weights")
     if args.seasons is not None and not args.seasonal:
         p.error("--seasons requires --seasonal")
     if args.seasons is not None and len(set(args.seasons))!=len(args.seasons):
@@ -308,7 +319,10 @@ def main():
         delivery_epsilon_kwh=args.delivery_epsilon,solver_time_limit_s=args.time_limit,mip_gap=args.mip_gap,
         upper_bound_scope="solver bound for each teacher optimization only; strict delivery conditional; backed proxy not native upper bound",
         causal_salvage="ex-post scoring only; optional structural policy terminal rewards are separately configured",
-        rt_tracking_modes=RT_TEACHERS,
+        rt_tracking_modes=RT_TEACHERS, no_imbalance_reward_teachers=list(NO_REWARD_TEACHERS),
+        downside_probability_weight_eur_mwh=args.downside_prob_weight,
+        downside_severity_weight=args.downside_severity_weight,
+        downside_information="training-only empirical DAM spread distribution by regime, weighted by causal forecast probabilities; not calibrated price CDF",
         original_benchmarks=list(ORIGINAL_BENCHMARKS),
         baseline_scoring="same initial SOC, activation seed, continuous SOC carry, native settlement and common ex-post salvage",
         causal_targets={"causal-joint":float(proto["episode"]["soc_init"]),
@@ -335,7 +349,24 @@ def main():
             from run_exp8_joint import cache_day
             fs=VintageFeatureSpace(env,96,args.xlsx)
             clf,delta,value,fit_meta=fit_for_block(env,fs,proto,window_days,excluded)
-            caches={d:cache_day(fs,clf,delta,env,d) for d in window_days}
+            regime_trace={} if DOWNSIDE_TEACHER in args.teachers else None
+            caches={d:cache_day(fs,clf,delta,env,d,regime_trace=regime_trace) for d in window_days}
+            downside_cache={}
+            if regime_trace is not None:
+                from imbalance_downside import fit_training_spreads, downside_statistics, directional_penalties
+                from pv_bess_gym.benchmark.tasks import split_days
+                train_set=set(fit_meta["train_dates"])
+                train=[d for d in sorted(split_days(env,"train",proto)) if env.day_date(d) in train_set]
+                if len(train)!=len(train_set):
+                    raise RuntimeError("Downside training split mismatch")
+                samples=fit_training_spreads(fs,train,env.day_start_index)
+                fit_meta["downside_training_support"]=[len(s) for s in samples]
+                for cache in caches.values():
+                    for key,(dam,_) in cache.items():
+                        probs=regime_trace[key]
+                        stats=downside_statistics(dam[:len(probs)],probs,samples)
+                        downside_cache[key]=(stats,directional_penalties(stats,args.mpc_risk,
+                            args.downside_prob_weight,args.downside_severity_weight))
             meta["fit"][season]=fit_meta
             write_json(args.out/"manifest.json",meta)
             def factory(teacher, day, incoming_soc):
@@ -348,7 +379,9 @@ def main():
                     agent=PilotAgent(env,fs,caches[day],[],"original",True,True,value,target,args.mpc_risk,
                         backed_trade=teacher in ("causal-joint-backed","causal-joint-both",*RT_TEACHERS),
                         horizon_steps=args.mpc_horizon,terminal_penalty=args.mpc_terminal_penalty,
-                        midnight_value=args.midnight_value,rt_tracking=RT_TEACHERS.get(teacher,"off"))
+                        midnight_value=args.midnight_value,rt_tracking=RT_TEACHERS.get(teacher,"off"),
+                        imbalance_reward=teacher not in NO_REWARD_TEACHERS,
+                        downside_cache=downside_cache if teacher==DOWNSIDE_TEACHER else None)
                     if teacher in ("causal-joint-buffer","causal-joint-both",*RT_TEACHERS):
                         agent.config.reserve_buffer_mode="proportional"
                     agent.config.terminal_energy_value_eur_per_kwh=args.d1_terminal_value
