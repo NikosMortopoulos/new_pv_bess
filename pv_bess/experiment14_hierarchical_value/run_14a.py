@@ -20,7 +20,10 @@ STARTS = dict(winter="2025-02-20", spring="2025-05-15",
               summer="2025-08-01", autumn="2025-09-15")
 TEST_CUTOFF = "2025-10-01"
 DOWNSIDE_TEACHER = "causal-joint-downside-risk"
-NO_REWARD_TEACHERS = ("causal-joint-no-imb-reward", DOWNSIDE_TEACHER)
+CF_TEACHER = "causal-joint-cf-redistribute"
+RISK_TEACHERS = (DOWNSIDE_TEACHER, CF_TEACHER)
+NO_REWARD_TEACHERS = ("causal-joint-no-imb-reward", *RISK_TEACHERS)
+CF_COUNTERS = ("cf_reference_failures","cf_redistribution_failures","cf_solves")
 RT_TEACHERS = {"causal-joint-rt-gate":"gate", "causal-joint-rt-all":"all", **{t:"all" for t in NO_REWARD_TEACHERS}}
 STRUCTURAL_TEACHERS = ("causal-joint-backed", "causal-joint-buffer", "causal-joint-both", *RT_TEACHERS)
 RT_COUNTERS = ("rt_tracking_steps","rt_tracking_corrections","rt_priority_conflicts",
@@ -130,13 +133,18 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
         r["mpc_midnight_value_eur_per_kwh"] = getattr(agent,"midnight_value",None)
         for k in ("solve_failures","id_failures","guard_interventions","fallback_steps",
                   "d1_fallback","sidc_rejected","sidc_no_trade_fallback_failures",
-                  "planned_sidc_abs_imbalance_kwh","sidc_plans_checked",*RT_COUNTERS):
+                  "planned_sidc_abs_imbalance_kwh","sidc_plans_checked",*RT_COUNTERS,*CF_COUNTERS):
             if hasattr(agent,k): r[k] = getattr(agent,k)
         cash = sum(r[k] for k in COMPONENTS[:5])-r["degradation_eur"]-r["penalties_eur"]
         if not np.isclose(cash, r["profit_eur"], atol=1e-5, rtol=1e-7):
             raise RuntimeError("Native cash reconciliation failed")
         soc = float(r["final_soc"])
         trace=pd.DataFrame(monitored.records)
+        r["ac_throughput_kwh"]=float(trace["p_batt_real_kw"].abs().sum()*env.market.dt_h)
+        if env.battery.degradation_on_ac_power:
+            expected_deg=r["ac_throughput_kwh"]*env.plant.battery.deg_eur_per_kwh_throughput
+            if not np.isclose(r["degradation_eur"],expected_deg,atol=1e-5,rtol=1e-6):
+                raise RuntimeError("Native AC degradation reconciliation failed")
         tracking=getattr(agent,"rt_tracking_records",[])
         if tracking:
             rt=pd.DataFrame(tracking).rename(columns=lambda c:c if c=="t" else "rt_"+c)
@@ -147,6 +155,9 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
         risk_records=getattr(agent,"imbalance_risk_records",[])
         if risk_records:
             pd.DataFrame(risk_records).to_csv(folder/f"imbalance_risk_{i+1}.csv",index=False)
+        cf_records=getattr(agent,"counterfactual_records",[])
+        if cf_records:
+            pd.DataFrame(cf_records).to_csv(folder/f"counterfactual_{i+1}.csv",index=False)
         daily.append(r)
         trace.to_csv(folder/f"native_steps_{i+1}.csv",index=False)
     pd.DataFrame(daily).to_csv(folder/"native_daily.csv",index=False)
@@ -155,6 +166,7 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
                 native_abs_imbalance_kwh=sum(r["absolute_imbalance_kwh"] for r in daily),
                 native_shortfall_mwh=sum(r["shortfall_mwh"] for r in daily),
                 native_throughput_kwh=sum(r["throughput_kwh"] for r in daily),
+                native_ac_throughput_kwh=sum(r["ac_throughput_kwh"] for r in daily),
                 native_curtailed_kwh=sum(r["curtailed_kwh"] for r in daily),
                 native_violation_kw_sum=sum(r["violation_kw_sum"] for r in daily),
                 native_activation_requested_kwh=sum(r["activation_requested_kwh"] for r in daily),
@@ -162,7 +174,7 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
                 native_solve_failures=sum(r.get("solve_failures",0) for r in daily),
                 **{"native_"+k:sum(r.get(k,0) for r in daily) for k in
                    ("d1_fallback","sidc_rejected","sidc_no_trade_fallback_failures",
-                    "planned_sidc_abs_imbalance_kwh","sidc_plans_checked",*RT_COUNTERS,
+                    "planned_sidc_abs_imbalance_kwh","sidc_plans_checked",*RT_COUNTERS,*CF_COUNTERS,
                     "rt_actual_abs_imbalance_kwh","rt_actual_minus_min_abs_imbalance_kwh")},
                 **{"native_"+k:sum(r[k] for r in daily) for k in COMPONENTS})
 
@@ -214,8 +226,8 @@ def fixed_soc_tables(rows, out):
     df=pd.DataFrame(rows)
     metrics=["native_cash_eur","native_inventory_adjusted_eur",
              "inventory_adjustment_eur","native_abs_imbalance_kwh",
-             "native_imbalance_eur","native_shortfall_mwh","native_throughput_kwh",
-             "native_curtailed_kwh","native_solve_failures","native_violation_kw_sum"]
+             "native_imbalance_eur","native_shortfall_mwh","native_throughput_kwh","native_ac_throughput_kwh","native_degradation_eur",
+             "native_curtailed_kwh","native_solve_failures","native_violation_kw_sum",*["native_"+k for k in CF_COUNTERS]]
     metrics=[m for m in metrics if m in df]
     df["inventory_adjustment_eur"]=df["native_inventory_adjusted_eur"]-df["native_cash_eur"]
     if "inventory_adjustment_eur" not in metrics:
@@ -298,6 +310,8 @@ def main():
     p.add_argument("--no-plots",action="store_true")
     p.add_argument("--no-original-benchmarks",action="store_true",
                    help="Skip automatic original repository baselines for a research-controller run")
+    p.add_argument("--degradation-eur-mwh",type=float,default=0.,help="Native settlement throughput cost and additional controller throughput cost")
+    p.add_argument("--imbalance-tolerance-kwh",type=float,default=.01,help="Counterfactual total/locked/target absolute imbalance budget tolerance")
     p.add_argument("--mpc-risk",type=float,default=25.,help="For structural variants only; EUR/MWh")
     p.add_argument("--downside-prob-weight",type=float,default=25.,help="EUR/MWh times probability of settlement loss")
     p.add_argument("--downside-severity-weight",type=float,default=1.,help="Multiplier on expected loss EUR/MWh")
@@ -321,6 +335,8 @@ def main():
         or min(args.downside_prob_weight,args.downside_severity_weight)<0
         or (any(t in NO_REWARD_TEACHERS for t in args.teachers) and args.mpc_risk<=0)):
         p.error("No-reward MPC needs positive base risk and nonnegative finite downside weights")
+    if not np.isfinite([args.degradation_eur_mwh,args.imbalance_tolerance_kwh]).all() or min(args.degradation_eur_mwh,args.imbalance_tolerance_kwh)<0:
+        p.error("Invalid degradation cost or counterfactual tolerance")
     if args.seasons is not None and not args.seasonal:
         p.error("--seasons requires --seasonal")
     if args.seasons is not None and len(set(args.seasons))!=len(args.seasons):
@@ -339,8 +355,12 @@ def main():
     signals=ROOT/proto["data"]["signals"]
     if not signals.is_dir() or not list(signals.glob("auction_prices_*.csv")) or not list(signals.glob("publication_times_*.csv")):
         raise RuntimeError("Original processed T1 data with publication sidecars required; no example_data fallback")
-    env=make_task_env("T1-Nominal",protocol=proto)
+    env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=args.degradation_eur_mwh)
     bat=env.plant.battery
+    if args.degradation_eur_mwh>0 and not env.battery.degradation_on_ac_power:
+        raise RuntimeError("Expected AC power degradation basis for joint objective parity")
+    if not np.isclose(bat.deg_eur_per_kwh_throughput,args.degradation_eur_mwh/1000):
+        raise RuntimeError("Native degradation configuration mismatch")
     if (env.episode_len!=96 or not np.isclose(env.market.dt_h,.25) or env.options.settlement!="v2"
         or env.intraday_gate_steps!=4 or env.intraday_block_steps!=4):
         raise RuntimeError("Expected 96-slot native T1 v2 with hourly SIDC")
@@ -367,6 +387,10 @@ def main():
         upper_bound_scope="solver bound for each teacher optimization only; strict delivery conditional; backed proxy not native upper bound",
         causal_salvage="ex-post scoring only; optional structural policy terminal rewards are separately configured",
         rt_tracking_modes=RT_TEACHERS, no_imbalance_reward_teachers=list(NO_REWARD_TEACHERS),
+        degradation_eur_mwh=args.degradation_eur_mwh,
+        degradation_policy="native settlement; added to existing original/D1 throughput regularizer; joint dispatch uses native coefficient",
+        counterfactual_teacher=CF_TEACHER,counterfactual_tolerance_kwh=args.imbalance_tolerance_kwh,
+        counterfactual_scope="nominal absolute imbalance minimization with no new trade; risk-economic second solve constrained by total and locked-prefix/target budgets; horizon import-feasibility guard; no calibrated scenario guarantee",
         downside_probability_weight_eur_mwh=args.downside_prob_weight,
         downside_severity_weight=args.downside_severity_weight,
         downside_information="training-only empirical DAM spread distribution by regime, weighted by causal forecast probabilities; not calibrated price CDF",
@@ -396,7 +420,7 @@ def main():
             from run_exp8_joint import cache_day
             fs=VintageFeatureSpace(env,96,args.xlsx)
             clf,delta,value,fit_meta=fit_for_block(env,fs,proto,window_days,excluded)
-            regime_trace={} if DOWNSIDE_TEACHER in args.teachers else None
+            regime_trace={} if any(t in RISK_TEACHERS for t in args.teachers) else None
             caches={d:cache_day(fs,clf,delta,env,d,regime_trace=regime_trace) for d in window_days}
             downside_cache={}
             if regime_trace is not None:
@@ -419,7 +443,9 @@ def main():
             def factory(teacher, day, incoming_soc):
                 if teacher in ORIGINAL_BENCHMARKS:
                     from pv_bess_gym import build_registered_algorithm
-                    return build_registered_algorithm(teacher,env)
+                    agent=build_registered_algorithm(teacher,env)
+                    agent.config.throughput_penalty_eur_mwh+=args.degradation_eur_mwh
+                    return agent
                 target=causal_terminal_target(teacher,incoming_soc,proto["episode"]["soc_init"])
                 if teacher in STRUCTURAL_TEACHERS:
                     from run_exp6_native import PilotAgent
@@ -428,12 +454,18 @@ def main():
                         horizon_steps=args.mpc_horizon,terminal_penalty=args.mpc_terminal_penalty,
                         midnight_value=args.midnight_value,rt_tracking=RT_TEACHERS.get(teacher,"off"),
                         imbalance_reward=teacher not in NO_REWARD_TEACHERS,
-                        downside_cache=downside_cache if teacher==DOWNSIDE_TEACHER else None)
+                        downside_cache=downside_cache if teacher in RISK_TEACHERS else None,
+                        counterfactual=teacher==CF_TEACHER,imbalance_tolerance_kwh=args.imbalance_tolerance_kwh)
+                    # Original D1 QP uses this regularizer; joint RT solve
+                    # already includes the native degradation coefficient.
+                    agent.config.throughput_penalty_eur_mwh+=args.degradation_eur_mwh
                     if teacher in ("causal-joint-buffer","causal-joint-both",*RT_TEACHERS):
                         agent.config.reserve_buffer_mode="proportional"
                     agent.config.terminal_energy_value_eur_per_kwh=args.d1_terminal_value
                     return agent
-                return make_agent("original_joint",env,fs,caches[day],[],[],value,target)
+                agent=make_agent("original_joint",env,fs,caches[day],[],[],value,target)
+                agent.config.throughput_penalty_eur_mwh+=args.degradation_eur_mwh
+                return agent
         for o in os:
             for h in args.horizons:
                 days=windows[season,o,h]
