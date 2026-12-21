@@ -141,6 +141,9 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
         soc = float(r["final_soc"])
         trace=pd.DataFrame(monitored.records)
         r["ac_throughput_kwh"]=float(trace["p_batt_real_kw"].abs().sum()*env.market.dt_h)
+        # The battery is initialized by env.reset inside run_episode.
+        if env.plant.battery.deg_eur_per_kwh_throughput>0 and not env.battery.degradation_on_ac_power:
+            raise RuntimeError("Expected AC power degradation basis for joint objective parity")
         if env.battery.degradation_on_ac_power:
             expected_deg=r["ac_throughput_kwh"]*env.plant.battery.deg_eur_per_kwh_throughput
             if not np.isclose(r["degradation_eur"],expected_deg,atol=1e-5,rtol=1e-6):
@@ -357,8 +360,6 @@ def main():
         raise RuntimeError("Original processed T1 data with publication sidecars required; no example_data fallback")
     env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=args.degradation_eur_mwh)
     bat=env.plant.battery
-    if args.degradation_eur_mwh>0 and not env.battery.degradation_on_ac_power:
-        raise RuntimeError("Expected AC power degradation basis for joint objective parity")
     if not np.isclose(bat.deg_eur_per_kwh_throughput,args.degradation_eur_mwh/1000):
         raise RuntimeError("Native degradation configuration mismatch")
     if (env.episode_len!=96 or not np.isclose(env.market.dt_h,.25) or env.options.settlement!="v2"
