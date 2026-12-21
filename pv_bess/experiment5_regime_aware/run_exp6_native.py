@@ -98,7 +98,7 @@ def mean_path(paths):
     return dict(out,day=-1,weight=1.)
 
 
-def physical_path(bat,grid,dt,pv,e0,cu,cd,activation,*,reserve_buffer=None):
+def physical_path(bat,grid,dt,pv,e0,cu,cd,activation,*,reserve_buffer=None,enforce_import_feasibility=False):
     """Nominal-efficiency mixed-integer path, exact direction and PCC clipping."""
     pv=np.asarray(pv,float); n=len(pv)
     P,E=bat.p_pcs_kw,bat.e_max_kwh
@@ -122,6 +122,10 @@ def physical_path(bat,grid,dt,pv,e0,cu,cd,activation,*,reserve_buffer=None):
     ex,im,gcons=meter_constraints(pv,actual,grid.export_cap_kw if grid.allow_export else 0.,
                                   grid.import_cap_kw if grid.allow_import else 0.,P)
     cons+=gcons
+    if enforce_import_feasibility:
+        # A clipped/unserved import is not available for battery charging.
+        import_cap=grid.import_cap_kw if grid.allow_import else 0.
+        cons += [actual>=-import_cap-pv]
     meter=(1-grid.loss_frac)*ex-(1+grid.loss_frac)*im
     deg=bat.deg_eur_per_kwh_throughput*dt*cp.norm1(actual)
     return q,energy,meter,deg,cons
@@ -192,10 +196,29 @@ def solve_d1(bat,grid,pv,dam,cap_up_price,cap_dn_price,e0,target,paths,config,ri
                 mean_up_energy_kwh=float(e_up.mean()),mean_down_energy_kwh=float(e_dn.mean()))
 
 
+def counterfactual_budgets(reference_kw,dt,tolerance_kwh,trade=None):
+    """Absolute-energy budgets from a no-new-trade reference trajectory."""
+    ref=np.asarray(reference_kw,float)
+    if (ref.ndim!=1 or not len(ref) or not np.isfinite(ref).all()
+        or not np.isfinite([dt,tolerance_kwh]).all() or dt<=0 or tolerance_kwh<0):
+        raise ValueError("Invalid reference imbalance")
+    energy=dt*np.abs(ref)
+    budgets=[(0,len(ref),float(energy.sum())+tolerance_kwh)]
+    if trade is not None:
+        lo,hi=trade[:2]
+        if not 0<=lo<hi<=len(ref):
+            raise ValueError("Invalid target block")
+        if lo:
+            budgets.append((0,lo,float(energy[:lo].sum())+tolerance_kwh))
+        budgets.append((lo,hi,float(energy[lo:hi].sum())+tolerance_kwh))
+    return budgets
+
+
 def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
                  remaining,value,position,risk,trade=None,*,backed_trade=False,
                  terminal_penalty=TERMINAL_PENALTY,midnight_value=None,diagnostics=None,
-                 current_tracking_interval=None,imbalance_reward=True,downside_weights=None):
+                 current_tracking_interval=None,imbalance_reward=True,downside_weights=None,
+                 minimize_imbalance=False,imbalance_budgets=(),enforce_import_feasibility=False):
     """One joint SIDC/dispatch lookahead, or RT-only with fixed position.
 
     trade=(start,stop,lower,upper), in local horizon coordinates. SIDC writes
@@ -204,7 +227,8 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
     """
     n=len(pv); P,E=bat.p_pcs_kw,bat.e_max_kwh
     activation=np.zeros(n); activation[0]=activation_now
-    q,e,m,deg,cons=physical_path(bat,grid,dt,pv,e0,cu,cd,activation)
+    q,e,m,deg,cons=physical_path(bat,grid,dt,pv,e0,cu,cd,activation,
+                                enforce_import_feasibility=enforce_import_feasibility)
     position=np.asarray(position,float)
     if position.shape!=(n,):
         raise ValueError("Position horizon mismatch")
@@ -238,6 +262,10 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
             cons += [m[lo:hi]-activation[lo:hi] == newpos[lo:hi]]
     # Terms independent of q and y omitted. Actual settlement unchanged.
     residual=m-activation-newpos
+    for start,stop,bound in imbalance_budgets:
+        if not (0<=start<stop<=n) or not np.isfinite(bound) or bound<0:
+            raise ValueError("Invalid imbalance budget")
+        cons += [dt*cp.norm1(residual[start:stop])<=bound]
     penalty=(risk*cp.norm1(residual) if downside_weights is None else
              cp.sum(cp.multiply(w[:,0],cp.pos(residual))+cp.multiply(w[:,1],cp.pos(-residual))))
     obj=dt/1000.*((price@m if imbalance_reward else 0.)-penalty)+cash-deg
@@ -256,8 +284,14 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
         obj+=value*e[-1]
     elif midnight_value is not None:
         obj+=midnight_value*e[-1]
-    solve_checked(obj,cons)
+    if minimize_imbalance:
+        if trade is not None:
+            raise ValueError("Reference minimization must have no SIDC trade")
+        obj=-dt*cp.norm1(residual)
+    objective=solve_checked(obj,cons)
     if diagnostics is not None:
+        diagnostics["objective"]=objective
+        diagnostics["terminal_energy_kwh"]=float(e.value[-1])
         diagnostics["planned_imbalance_kw"]=np.asarray(m.value)-activation-(np.asarray(newpos.value) if trade is not None else position)
     if diagnostics is not None and trade is not None:
         residual=np.asarray(m.value)[lo:hi]-activation[lo:hi]-np.asarray(newpos.value)[lo:hi]
@@ -268,12 +302,18 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
 class PilotAgent(NativeEconomicAgent):
     def __init__(self,env,fs,cache,library,planner,sidc,informed,value,soc,risk,*,
                  backed_trade=False,horizon_steps=H,terminal_penalty=TERMINAL_PENALTY,
-                 midnight_value=None,rt_tracking="off",imbalance_reward=True,downside_cache=None):
+                 midnight_value=None,rt_tracking="off",imbalance_reward=True,downside_cache=None,
+                 counterfactual=False,imbalance_tolerance_kwh=.01):
         if rt_tracking not in ("off","gate","all"):
             raise ValueError("Invalid RT tracking mode")
         self.rt_tracking=rt_tracking
         self.imbalance_reward=bool(imbalance_reward)
         self.downside_cache=downside_cache
+        self.counterfactual=bool(counterfactual)
+        self.imbalance_tolerance_kwh=float(imbalance_tolerance_kwh)
+        if (self.counterfactual and (self.imbalance_reward or downside_cache is None or rt_tracking!="all")
+            or not np.isfinite(self.imbalance_tolerance_kwh) or self.imbalance_tolerance_kwh<0):
+            raise ValueError("Invalid counterfactual MPC configuration")
         if (not self.imbalance_reward and risk<=0) or (self.imbalance_reward and downside_cache is not None):
             raise ValueError("Invalid no-reward MPC parameters")
         if (not isinstance(horizon_steps,int) or not 1<=horizon_steps<=H or
@@ -298,6 +338,9 @@ class PilotAgent(NativeEconomicAgent):
         self.rt_post_projection_abs_imbalance_kwh=0.; self.rt_projection_kwh=0.
         self.rt_tracking_records=[]
         self.imbalance_risk_records=[]
+        self.counterfactual_records=[]
+        self.cf_reference_failures=0; self.cf_redistribution_failures=0
+        self.cf_solves=0
 
     def _build_d1_plan(self,obs):
         if self.planner=="original":
@@ -395,15 +438,53 @@ class PilotAgent(NativeEconomicAgent):
                     risk_rows.append(row)
                 self.imbalance_risk_records.extend(risk_rows)
             diagnostics={}
+            reference_plan=None
+            budgets=[]
+            cf_row=None
             try:
+                if self.counterfactual:
+                    ref={}
+                    cf_row=dict(gate_t=t,trade_due=id_due,status="reference_pending",horizon_steps=n)
+                    self.counterfactual_records.append(cf_row)
+                    reference_plan,_=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
+                        pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
+                        cu,cd,a,L-end,self.value,pos,self.risk,None,
+                        terminal_penalty=self.terminal_penalty,midnight_value=self.midnight_value,
+                        current_tracking_interval=current_interval,imbalance_reward=False,
+                        diagnostics=ref,minimize_imbalance=True,enforce_import_feasibility=True)
+                    ref_abs=self.dt_hours*np.abs(ref["planned_imbalance_kw"])
+                    eps=self.imbalance_tolerance_kwh
+                    for row,imb in zip(risk_rows,ref["planned_imbalance_kw"]):
+                        row["reference_imbalance_kw"]=float(imb)
+                    total=float(ref_abs.sum())
+                    budgets=counterfactual_budgets(ref["planned_imbalance_kw"],self.dt_hours,eps,trade)
+                    cf_row.update(status="redistribution_pending",baseline_abs_imbalance_kwh=total,
+                                  reference_terminal_energy_kwh=ref["terminal_energy_kwh"])
+                    if id_due:
+                        lo,hi=trade[:2]
+                        # Existing pre-gate locked deliveries and the new block
+                        # each must have no more aggregate nominal deviation.
+                        cf_row.update(baseline_locked_kwh=float(ref_abs[:lo].sum()),
+                                      baseline_target_kwh=float(ref_abs[lo:hi].sum()))
                 self.plan,y=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
                     pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
                     cu,cd,a,L-end,self.value,pos,self.risk,trade,
-                    backed_trade=self.backed_trade,terminal_penalty=self.terminal_penalty,
+                    backed_trade=self.backed_trade and not self.counterfactual,terminal_penalty=self.terminal_penalty,
                     midnight_value=self.midnight_value,diagnostics=diagnostics,
                     current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
-                            downside_weights=downside_weights)
+                            downside_weights=downside_weights,imbalance_budgets=budgets,
+                            enforce_import_feasibility=self.counterfactual)
                 self.plan_gate=t
+                if cf_row is not None:
+                    abs_imb=self.dt_hours*np.abs(diagnostics["planned_imbalance_kw"])
+                    cf_row.update(status="optimized",optimized_abs_imbalance_kwh=float(abs_imb.sum()),
+                                  optimized_terminal_energy_kwh=diagnostics["terminal_energy_kwh"],
+                                  sidc_adjustment_kw=float(y))
+                    if id_due:
+                        lo,hi=trade[:2]
+                        cf_row.update(optimized_locked_kwh=float(abs_imb[:lo].sum()),
+                                      optimized_target_kwh=float(abs_imb[lo:hi].sum()))
+                    self.cf_solves+=1
                 for row,imb in zip(risk_rows,diagnostics["planned_imbalance_kw"]):
                     row.update(accepted=True,planned_imbalance_kw=float(imb))
                 if id_due:
@@ -415,13 +496,22 @@ class PilotAgent(NativeEconomicAgent):
             except (RuntimeError,cp.error.SolverError):
                 self.solve_failures+=1; self.id_failures+=int(id_due)
                 self.plan=np.empty(0); self.plan_gate=t
+                if cf_row is not None:
+                    if reference_plan is not None:
+                        self.cf_redistribution_failures+=1
+                        cf_row["status"]="redistribution_failed_reference_used"
+                        self.plan=reference_plan
+                    else:
+                        self.cf_reference_failures+=1
+                        cf_row["status"]="reference_failed"
                 if id_due and self.backed_trade:
                     # No unbacked transaction is emitted; re-optimize dispatch
                     # against the existing commercial position instead.
                     self.sidc_rejected+=1
                     action["intraday"]=self._clip_intraday(np.array([0.],np.float32))
                     try:
-                        self.plan,_=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
+                        if reference_plan is None:
+                            self.plan,_=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
                             pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
                             cu,cd,a,L-end,self.value,pos,self.risk,None,
                             terminal_penalty=self.terminal_penalty,midnight_value=self.midnight_value,
