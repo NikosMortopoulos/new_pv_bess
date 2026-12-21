@@ -195,7 +195,7 @@ def solve_d1(bat,grid,pv,dam,cap_up_price,cap_dn_price,e0,target,paths,config,ri
 def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
                  remaining,value,position,risk,trade=None,*,backed_trade=False,
                  terminal_penalty=TERMINAL_PENALTY,midnight_value=None,diagnostics=None,
-                 current_tracking_interval=None):
+                 current_tracking_interval=None,imbalance_reward=True,downside_weights=None):
     """One joint SIDC/dispatch lookahead, or RT-only with fixed position.
 
     trade=(start,stop,lower,upper), in local horizon coordinates. SIDC writes
@@ -214,6 +214,12 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
             raise ValueError("Invalid current RT tracking interval")
         # Minimum current-slot imbalance is fixed before deciding future trades.
         cons += [q[0]>=qlo,q[0]<=qhi]
+    if not imbalance_reward and (not np.isfinite(risk) or risk<=0):
+        raise ValueError("No-reward MPC requires positive base penalty")
+    if downside_weights is not None:
+        w=np.asarray(downside_weights,float)
+        if imbalance_reward or w.shape!=(n,2) or not np.isfinite(w).all() or np.any(w<=0):
+            raise ValueError("Invalid directional penalties")
     y=None; newpos=position; cash=0.
     if trade is not None:
         lo,hi,lower,upper=trade
@@ -223,14 +229,18 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
         y=cp.Variable()
         cons += [y>=lower,y<=upper]
         newpos=position+mask*y
-        cash=dt/1000.*float(np.sum((id_price-price)*mask))*y
+        trade_price=id_price-price if imbalance_reward else id_price
+        cash=dt/1000.*float(np.sum(trade_price*mask))*y
         if backed_trade:
             # Back the newly traded NET position, not the adjustment itself.
             # A buyback is valid even if the battery cannot absorb that volume.
             # Future activation in this model is nominally zero.
             cons += [m[lo:hi]-activation[lo:hi] == newpos[lo:hi]]
     # Terms independent of q and y omitted. Actual settlement unchanged.
-    obj=dt/1000.*(price@m-risk*cp.norm1(m-activation-newpos))+cash-deg
+    residual=m-activation-newpos
+    penalty=(risk*cp.norm1(residual) if downside_weights is None else
+             cp.sum(cp.multiply(w[:,0],cp.pos(residual))+cp.multiply(w[:,1],cp.pos(-residual))))
+    obj=dt/1000.*((price@m if imbalance_reward else 0.)-penalty)+cash-deg
     emin,emax=bat.soc_min*E,bat.soc_max*E
     eta=float(np.clip(bat.eta_nom,.85,.995)); aux=bat.aux_kw
     sd=1-bat.self_discharge_per_day*dt/24
@@ -247,6 +257,8 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
     elif midnight_value is not None:
         obj+=midnight_value*e[-1]
     solve_checked(obj,cons)
+    if diagnostics is not None:
+        diagnostics["planned_imbalance_kw"]=np.asarray(m.value)-activation-(np.asarray(newpos.value) if trade is not None else position)
     if diagnostics is not None and trade is not None:
         residual=np.asarray(m.value)[lo:hi]-activation[lo:hi]-np.asarray(newpos.value)[lo:hi]
         diagnostics["planned_sidc_abs_imbalance_kwh"]=float(dt*np.abs(residual).sum())
@@ -256,10 +268,14 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
 class PilotAgent(NativeEconomicAgent):
     def __init__(self,env,fs,cache,library,planner,sidc,informed,value,soc,risk,*,
                  backed_trade=False,horizon_steps=H,terminal_penalty=TERMINAL_PENALTY,
-                 midnight_value=None,rt_tracking="off"):
+                 midnight_value=None,rt_tracking="off",imbalance_reward=True,downside_cache=None):
         if rt_tracking not in ("off","gate","all"):
             raise ValueError("Invalid RT tracking mode")
         self.rt_tracking=rt_tracking
+        self.imbalance_reward=bool(imbalance_reward)
+        self.downside_cache=downside_cache
+        if (not self.imbalance_reward and risk<=0) or (self.imbalance_reward and downside_cache is not None):
+            raise ValueError("Invalid no-reward MPC parameters")
         if (not isinstance(horizon_steps,int) or not 1<=horizon_steps<=H or
             not np.isfinite(risk) or risk<0 or not np.isfinite(terminal_penalty) or terminal_penalty<0 or
             (midnight_value is not None and not np.isfinite(midnight_value))):
@@ -281,6 +297,7 @@ class PilotAgent(NativeEconomicAgent):
         self.rt_min_abs_imbalance_kwh=0.; self.rt_pre_projection_abs_imbalance_kwh=0.
         self.rt_post_projection_abs_imbalance_kwh=0.; self.rt_projection_kwh=0.
         self.rt_tracking_records=[]
+        self.imbalance_risk_records=[]
 
     def _build_d1_plan(self,obs):
         if self.planner=="original":
@@ -360,6 +377,23 @@ class PilotAgent(NativeEconomicAgent):
                 pos[target.start-t:target.stop-t]=self._day_ahead_schedule[target]
                 trade=(target.start-t,target.stop-t,lo,hi)
                 self.id_solves+=1
+            downside_weights=None
+            risk_rows=[]
+            if not self.imbalance_reward:
+                stats=None
+                if self.downside_cache is not None:
+                    stats,downside_weights=self.downside_cache[(int(self.env._i0),t)]
+                    stats=stats[:n]; downside_weights=downside_weights[:n]
+                for k in range(n):
+                    row=dict(gate_t=t,delivery_t=t+k,
+                        weight_long_eur_mwh=float(downside_weights[k,0]) if downside_weights is not None else self.risk,
+                        weight_short_eur_mwh=float(downside_weights[k,1]) if downside_weights is not None else self.risk,
+                        accepted=False)
+                    if stats is not None:
+                        row.update(zip(("loss_prob_long","loss_prob_short","expected_loss_long_eur_mwh",
+                                        "expected_loss_short_eur_mwh"),map(float,stats[k])))
+                    risk_rows.append(row)
+                self.imbalance_risk_records.extend(risk_rows)
             diagnostics={}
             try:
                 self.plan,y=solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
@@ -367,8 +401,11 @@ class PilotAgent(NativeEconomicAgent):
                     cu,cd,a,L-end,self.value,pos,self.risk,trade,
                     backed_trade=self.backed_trade,terminal_penalty=self.terminal_penalty,
                     midnight_value=self.midnight_value,diagnostics=diagnostics,
-                    current_tracking_interval=current_interval)
+                    current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
+                            downside_weights=downside_weights)
                 self.plan_gate=t
+                for row,imb in zip(risk_rows,diagnostics["planned_imbalance_kw"]):
+                    row.update(accepted=True,planned_imbalance_kw=float(imb))
                 if id_due:
                     self.planned_sidc_abs_imbalance_kwh+=diagnostics["planned_sidc_abs_imbalance_kwh"]
                     self.sidc_plans_checked+=1
@@ -388,7 +425,8 @@ class PilotAgent(NativeEconomicAgent):
                             pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
                             cu,cd,a,L-end,self.value,pos,self.risk,None,
                             terminal_penalty=self.terminal_penalty,midnight_value=self.midnight_value,
-                            current_tracking_interval=current_interval)
+                            current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
+                            downside_weights=downside_weights)
                     except (RuntimeError,cp.error.SolverError):
                         self.sidc_no_trade_fallback_failures+=1
         idx=t-self.plan_gate
