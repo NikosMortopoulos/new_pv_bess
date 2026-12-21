@@ -1,4 +1,4 @@
-"""Experiment 15A: learn relative midnight continuation curves from causal rollouts.
+"""Experiment 15A/B: learn midnight, intraday and D1 continuation values.
 
 No learned controller is deployed by this experiment. Train March-July; validate
 August-September; never use October-December or protocol held-out days.
@@ -178,6 +178,211 @@ def fit_and_evaluate(labels,contexts,socs,capacity,alpha,salvage,out):
     print(m[m.split=="validation"].to_string(index=False),flush=True)
 
 
+def predictor_raw(model,X):
+    X=np.asarray(X,float); med=np.asarray(model["median"])
+    Z=(np.where(np.isfinite(X),X,med)-np.asarray(model["mean"]))/np.asarray(model["scale"])
+    return np.asarray(model["intercept"])+Z@np.asarray(model["coef"])
+
+
+def d1_context(env,agent_for,day,seed):
+    """Use exactly the observation available to the teacher's D1 planner."""
+    a=agent_for(day,.5); a.reset()
+    obs,_=env.reset(options={"day":int(day),"soc_init":.5,"activation_seed":int(seed)})
+    out={}
+    for name,val in (("pv",a._episode_forecast_pv_kw(obs)),("dam",a._episode_dam_prices(obs))):
+        out.update(summarize_visible(val,"d1_"+name))
+    for name,val in zip(("cup","cdn"),a._episode_afrr_cap_prices(obs)):
+        out.update(summarize_visible(val,"d1_"+name))
+    return out
+
+
+def d1_example(folder,origin,split,seed,soc,variant,context):
+    daily=pd.read_csv(folder/"native_daily.csv").iloc[0]
+    steps=pd.read_csv(folder/"native_steps_1.csv")
+    if daily.get("d1_fallback",0):
+        # Fallback plans are not certified by the D1 optimizer.
+        return None
+    dam=steps.dam_position_kw.to_numpy(float)
+    out=dict(origin=origin,split=split,activation_seed=seed,variant=variant,initial_soc=soc,
+        downstream_eur=float(daily.profit_eur-daily.dam_eur-daily.afrr_capacity_eur),
+        final_soc=float(daily.final_soc),solve_failures=int(daily.get("solve_failures",0)),
+        realized_abs_imbalance_kwh=float(daily.absolute_imbalance_kwh),
+        realized_throughput_kwh=float(daily.throughput_kwh),
+        realized_shortfall_mwh=float(daily.shortfall_mwh),
+        cap_up_kw=float(steps.cap_up_commit_kw.iloc[0]),cap_down_kw=float(steps.cap_down_commit_kw.iloc[0]),
+        **context,**summarize_visible(dam,"schedule"))
+    # Retain delivery-time structure of the commercial plan.
+    out.update({f"schedule_h{i:02d}":float(x.mean()) for i,x in enumerate(np.array_split(dam,24))})
+    return out
+
+
+def intraday_context(env,fs,agent,obs,day,t):
+    """Gate information only; exclude intervened energy from context."""
+    x,_=fs.block_features(env.day_start_index(day),t,fs.L)
+    out=dict(slot=float(t),current_pv_kw=float(obs["physical"][2]),
+        cap_up_kw=float(agent._d1_cap_up_kw),cap_down_kw=float(agent._d1_cap_down_kw))
+    for name in ("pv_fc_t","dam_t","cup_t","cdn_t","id_spread_t"):
+        out.update(summarize_visible(x[:,fs.feat_names.index(name)],name))
+    pos=np.asarray(agent._day_ahead_schedule[t:],float)+np.asarray(env.id_adjustment_profile_kw[t:],float)
+    out.update(summarize_visible(pos,"position"))
+    out.update(summarize_visible(pos[:env.intraday_gate_steps],"locked_position"))
+    # Use the same causal price forecast cache as the deployed teacher.
+    dam,spread=agent.forecast_cache[(int(env._i0),t)]
+    out.update(summarize_visible(dam[:len(spread)]+spread,"imb_signal"))
+    from run_native_mpc import observed_activation_kw
+    out["observed_activation_kw"]=float(observed_activation_kw(env,np.asarray(obs["physical"],float),
+            agent._d1_cap_up_kw,agent._d1_cap_down_kw))
+    return out
+
+
+def intraday_branch(env,fs,agent_for,day,seed,t_branch,soc,baseline,tail):
+    """Replay the same prefix; intervene only at an actual joint-MPC gate."""
+    a=agent_for(day,.5); a.reset()
+    obs,_=env.reset(options={"day":int(day),"soc_init":.5,"activation_seed":int(seed)})
+    suffix=0.; context=None; before=None
+    abs_imbalance=throughput=shortfall=0.
+    for t in range(env.episode_len):
+        if t==t_branch:
+            before=float(obs["physical"][0])
+            context=intraday_context(env,fs,a,obs,day,t)
+            env.battery.soc=float(soc)
+            obs=env._get_obs()
+            if not np.isclose(float(obs["physical"][0]),soc,atol=1e-5):
+                raise RuntimeError("SOC intervention did not reach observation")
+        obs,reward,terminated,truncated,info=env.step(a.act(obs))
+        if t<t_branch:
+            ref=baseline.iloc[t]
+            if (not np.isclose(float(env.battery.soc),float(ref.soc),atol=2e-5) or
+                not np.isclose(float(reward),float(ref.reward),atol=1e-4) or
+                not np.isclose(float(info["scheduled_position_kw"]),float(ref.scheduled_position_kw),atol=1e-3)):
+                raise RuntimeError(f"Prefix replay mismatch at slot {t}")
+        else:
+            suffix+=float(reward-info["dam_eur"]-info["afrr_capacity_eur"])
+            abs_imbalance+=abs(float(info["imbalance_kwh"]))
+            throughput+=float(info["throughput_kwh"])
+            shortfall+=float(info["shortfall_mwh"])
+        if bool(terminated or truncated)!=(t==env.episode_len-1):
+            raise RuntimeError("Incomplete intraday branch")
+    final=float(env.battery.soc)
+    return dict(initial_soc=soc,observed_prebranch_soc=before,final_soc=final,
+        suffix_value_eur=suffix+tail*env.plant.battery.e_max_kwh*final,
+        solve_failures=int(a.solve_failures),realized_abs_imbalance_kwh=abs_imbalance,
+        realized_throughput_kwh=throughput,realized_shortfall_mwh=shortfall),context
+
+
+def collect_extra(env,fs,agent_for,r,seeds,socs,args,extra):
+    day=r["days"][0]; origin=r["origin"]; split=r["split"]
+    variants=(("reserve25",.25,None),("terminal050",None,.05),("terminal180",None,.18))
+    if args.smoke: variants=variants[:1]
+    for seed in seeds:
+        context=d1_context(env,agent_for,day,seed)
+        for soc in socs:
+            folder=args.out/"runs"/origin/f"seed{seed}_soc{soc:g}"
+            row=d1_example(folder,origin,split,seed,soc,"reference",context)
+            if row is not None: extra["d1"].append(row)
+        for name,cap,terminal in variants:
+            def variant_agent(d,incoming):
+                a=agent_for(d,incoming)
+                if cap is not None:
+                    a.config.reserve_max_fraction=cap
+                    a.reserve_power_cap_kw=cap*a.battery_cfg.p_pcs_kw
+                if terminal is not None:
+                    a.config.terminal_energy_value_eur_per_kwh=terminal
+                return a
+            folder=args.out/"d1_variants"/origin/f"seed{seed}_{name}"
+            folder.mkdir(parents=True,exist_ok=False)
+            native_rollout(env,[day],seed,.5,variant_agent,folder)
+            row=d1_example(folder,origin,split,seed,.5,name,context)
+            if row is not None: extra["d1"].append(row)
+        baseline=pd.read_csv(args.out/"runs"/origin/f"seed{seed}_soc0.5"/"native_steps_1.csv")
+        for t in args.intraday_slots:
+            group=[]; features=None
+            for soc in args.intraday_soc_grid:
+                branch,ctx=intraday_branch(env,fs,agent_for,day,seed,t,soc,baseline,args.seed_terminal_eur_kwh)
+                if features is None: features=ctx
+                else:
+                    if not np.allclose(list(features.values()),list(ctx.values()),equal_nan=True,atol=1e-5):
+                        raise RuntimeError("Counterfactual branch contexts differ")
+                group.append(dict(origin=origin,split=split,activation_seed=seed,branch_slot=t,**branch))
+            ref=next(x["suffix_value_eur"] for x in group if x["initial_soc"]==.5)
+            for x in group: x["relative_value_eur"]=x["suffix_value_eur"]-ref
+            extra["intraday"].extend(group)
+            extra["intraday_context"].append(dict(origin=origin,split=split,activation_seed=seed,branch_slot=t,**features))
+        print(f"extra values {split} {origin} seed={seed}: D1 variants + intraday branches complete",flush=True)
+    for name,rows in extra.items():
+        pd.DataFrame(rows).to_csv(args.out/f"{name}_labels.csv",index=False)
+
+
+def fit_extra(extra,args,capacity):
+    # A whole origin stays in one chronological split, including all SOCs,
+    # branch times, plan variants and activation seeds.
+    out=args.out; metrics=[]
+    labels=pd.DataFrame(extra["intraday"]); ctx=pd.DataFrame(extra["intraday_context"])
+    keys=["origin","split","activation_seed","branch_slot"]
+    y=labels.pivot(index=keys,columns="initial_soc",values="relative_value_eur").reindex(columns=args.intraday_soc_grid)
+    X=ctx.set_index(keys).loc[y.index]; cols=list(X.columns)
+    train=y.index.get_level_values("split")=="train"; Y=y.to_numpy(float)
+    ref=args.intraday_soc_grid.index(.5)
+    model=fit_ridge_curve(X.to_numpy(float)[train],Y[train],args.ridge_alpha)
+    model.update(feature_names=cols,soc_knots=args.intraday_soc_grid,reference_soc=.5,
+                 teacher=args.teacher,target="remaining in-day native cash excluding DAM and capacity, plus linear tail salvage")
+    write_json(out/"intraday_model.json",model)
+    preds={"ridge":predict_curve(model,X.to_numpy(float),ref),
+           "mean_curve":np.broadcast_to(Y[train].mean(axis=0),Y.shape),
+           "linear_salvage":np.broadcast_to(args.seed_terminal_eur_kwh*capacity*(np.asarray(args.intraday_soc_grid)-.5),Y.shape)}
+    rows=[]; slopes=[]
+    for name,P in preds.items():
+        for split,mask in (("train",train),("validation",~train)):
+            ns=np.arange(Y.shape[1])!=ref
+            slope=np.diff(Y[mask],axis=1)/(capacity*np.diff(args.intraday_soc_grid))
+            ps=np.diff(P[mask],axis=1)/(capacity*np.diff(args.intraday_soc_grid))
+            metrics.append(dict(value="intraday",model=name,split=split,n_contexts=int(mask.sum()),
+                n_origins=len(set(y.index.get_level_values("origin")[mask])),
+                mae_eur=float(np.abs(P[mask][:,ns]-Y[mask][:,ns]).mean()),
+                marginal_mae_eur_kwh=float(np.abs(ps-slope).mean()),
+                marginal_sign_accuracy=float((np.sign(ps)==np.sign(slope)).mean())))
+        for i,k in enumerate(y.index):
+            for j,soc in enumerate(args.intraday_soc_grid):
+                rows.append(dict(zip(keys,k),model=name,initial_soc=soc,actual_relative_eur=Y[i,j],predicted_relative_eur=P[i,j]))
+            for j,(lo,hi) in enumerate(zip(args.intraday_soc_grid[:-1],args.intraday_soc_grid[1:])):
+                de=capacity*(hi-lo)
+                slopes.append(dict(zip(keys,k),model=name,soc_left=lo,soc_right=hi,
+                    actual_net_energy_value_eur_kwh=(Y[i,j+1]-Y[i,j])/de,
+                    predicted_net_energy_value_eur_kwh=(P[i,j+1]-P[i,j])/de))
+    pd.DataFrame(rows).to_csv(out/"intraday_predictions.csv",index=False)
+    pd.DataFrame(slopes).to_csv(out/"intraday_marginal_predictions.csv",index=False)
+    d=pd.DataFrame(extra["d1"])
+    ignore={"origin","split","activation_seed","variant","downstream_eur","final_soc","solve_failures",
+            "realized_abs_imbalance_kwh","realized_throughput_kwh","realized_shortfall_mwh"}
+    cols=[c for c in d if c not in ignore]
+    train=d.split.eq("train").to_numpy()
+    X=d[cols].to_numpy(float); Y=d[["downstream_eur"]].to_numpy(float)
+    model=fit_ridge_curve(X[train],Y[train],args.ridge_alpha)
+    model.update(feature_names=cols,teacher=args.teacher,
+        target="first-day downstream native cash excluding DAM and reserve capacity; includes degradation; excludes terminal value")
+    write_json(out/"d1_model.json",model)
+    d["predicted_downstream_eur"]=predictor_raw(model,X)[:,0]
+    pairkeys=["origin","split","activation_seed","initial_soc"]
+    ref=d[d.variant=="reference"][pairkeys+["downstream_eur","predicted_downstream_eur"]]
+    paired=d.merge(ref,on=pairkeys,suffixes=("","_reference"),validate="many_to_one")
+    paired=paired[paired.variant!="reference"].copy()
+    paired["actual_delta_eur"]=paired.downstream_eur-paired.downstream_eur_reference
+    paired["predicted_delta_eur"]=paired.predicted_downstream_eur-paired.predicted_downstream_eur_reference
+    paired.to_csv(out/"d1_paired_predictions.csv",index=False)
+    d.to_csv(out/"d1_predictions.csv",index=False)
+    for split in ("train","validation"):
+        x=paired[paired.split==split]
+        if x.empty: continue
+        a=x.actual_delta_eur; b=x.predicted_delta_eur
+        metrics.append(dict(value="d1_flexibility",model="ridge",split=split,n_contexts=len(x),
+            n_origins=x.origin.nunique(),mae_eur=float(np.abs(a-b).mean()),
+            marginal_sign_accuracy=float((np.sign(a)==np.sign(b)).mean())))
+        metrics.append(dict(value="d1_flexibility",model="zero_delta",split=split,n_contexts=len(x),
+            n_origins=x.origin.nunique(),mae_eur=float(np.abs(a).mean())))
+    m=pd.DataFrame(metrics);m.to_csv(out/"extra_value_metrics.csv",index=False)
+    print(m.to_string(index=False),flush=True)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out",type=Path,required=True)
@@ -191,12 +396,19 @@ def main():
     p.add_argument("--seed-terminal-eur-kwh",type=float,default=.10626)
     p.add_argument("--ridge-alpha",type=float,default=20.)
     p.add_argument("--xlsx",type=Path,default=ROOT/"data/manakidis/System_Imbalance_Forecasting_Sensitivity_Analysis_Data_2025.xlsx")
+    p.add_argument("--all-values",action="store_true",help="Collect and train intraday and D1 flexibility values too")
+    p.add_argument("--intraday-slots",type=int,nargs="+",default=[24,48,72])
+    p.add_argument("--intraday-soc-grid",type=float,nargs="+",default=[.05,.275,.5,.725,.95])
     p.add_argument("--smoke",action="store_true",help="One origin/month, three SOCs, one delivery day; pipeline test only")
     args=p.parse_args()
     if args.smoke:
         args.train_per_month=args.val_per_month=args.horizon=1
         args.soc_grid=[.05,.5,.95]
+        args.intraday_slots=[48]; args.intraday_soc_grid=[.05,.5,.95]
     socs=sorted(set(args.soc_grid))
+    args.intraday_soc_grid=sorted(set(args.intraday_soc_grid))
+    if args.all_values and (len(args.intraday_soc_grid)<3 or .5 not in args.intraday_soc_grid or not np.isfinite(args.intraday_soc_grid).all() or not all(0<t<96 and t%2==0 for t in args.intraday_slots) or len(set(args.intraday_slots))!=len(args.intraday_slots)):
+        p.error("Invalid intraday SOC grid or branch slots (must be reoptimization gates)")
     if (len(socs)<3 or not np.isfinite(socs).all() or .5 not in socs or
         min(args.train_per_month,args.val_per_month,args.seeds)<1 or
         not np.isfinite([args.degradation_eur_mwh,args.seed_terminal_eur_kwh,args.ridge_alpha]).all() or
@@ -207,6 +419,8 @@ def main():
     bat=env.plant.battery
     if not bat.soc_min<=socs[0]<=socs[-1]<=bat.soc_max or env.episode_len!=96:
         p.error("SOC outside native limits or unexpected episode length")
+    if args.all_values and not bat.soc_min<=args.intraday_soc_grid[0]<=args.intraday_soc_grid[-1]<=bat.soc_max:
+        p.error("Intraday SOC outside native limits")
     seeds=proto["episode"]["activation_seeds"][:args.seeds]
     if len(seeds)!=args.seeds: p.error("Not enough activation seeds")
     fs=VintageFeatureSpace(env,96,args.xlsx)
@@ -222,9 +436,12 @@ def main():
         label="realized native cash over consecutive days + linear tail salvage; relative to SOC .5 under same seed/origin; no initial energy subtraction",
         teacher_policy="linear seed terminal reward in original D1 and in-day MPC; learned models not deployed",
         protocol_sha256=file_hash(ROOT/"configs/journal.yaml"),workbook_sha256=file_hash(args.xlsx),
-        fit={})
+        all_values=args.all_values,intraday_slots=args.intraday_slots,intraday_soc_grid=args.intraday_soc_grid,
+        d1_target="same-day downstream actual cash excluding DAM and reserve capacity, no terminal salvage",
+        intraday_target="replayed prefix then SOC intervention at a reoptimization gate; remaining controllable native cash plus linear tail salvage",fit={})
     write_json(args.out/"manifest.json",meta)
     features=[]; rows=[]
+    extra={"d1":[],"intraday":[],"intraday_context":[]}
     for month in MONTHS:
         block=[r for r in origins if r["month"]==month]
         days=sorted({d for r in block for d in r["days"]})
@@ -272,9 +489,12 @@ def main():
                 rows.extend(group)
                 pd.DataFrame(rows).to_csv(args.out/"labels.csv",index=False)
                 pd.DataFrame(features).to_csv(args.out/"contexts.csv",index=False)
+            if args.all_values:
+                collect_extra(env,fs,agent_for,r,seeds,socs,args,extra)
         write_json(args.out/"manifest.json",meta)
     fit_and_evaluate(pd.DataFrame(rows),pd.DataFrame(features),socs,bat.e_max_kwh,args.ridge_alpha,args.seed_terminal_eur_kwh,args.out)
-    meta.update(complete=True,points=len(rows));write_json(args.out/"manifest.json",meta)
+    if args.all_values: fit_extra(extra,args,bat.e_max_kwh)
+    meta.update(complete=True,points=len(rows),extra_counts={k:len(v) for k,v in extra.items()});write_json(args.out/"manifest.json",meta)
 
 
 if __name__=="__main__":
