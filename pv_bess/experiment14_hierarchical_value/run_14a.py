@@ -24,7 +24,9 @@ STRUCTURAL_TEACHERS = ("causal-joint-backed", "causal-joint-buffer", "causal-joi
 RT_COUNTERS = ("rt_tracking_steps","rt_tracking_corrections","rt_priority_conflicts",
                "rt_min_abs_imbalance_kwh","rt_pre_projection_abs_imbalance_kwh",
                "rt_post_projection_abs_imbalance_kwh","rt_projection_kwh")
-CAUSAL_TEACHERS = ("causal-joint", "causal-joint-aligned", *STRUCTURAL_TEACHERS)
+ORIGINAL_BENCHMARKS = ("da-opt-mpc", "da-opt-id-mpc")
+RESEARCH_TEACHERS = ("causal-joint", "causal-joint-aligned", *STRUCTURAL_TEACHERS)
+CAUSAL_TEACHERS = (*RESEARCH_TEACHERS, *ORIGINAL_BENCHMARKS)
 TEACHERS = ("oracle-deliver", "backed-proxy", "oracle-unrestricted", *CAUSAL_TEACHERS)
 KEYS = ["season", "origin", "horizon_days", "activation_seed", "teacher",
         "salvage_eur_kwh"]
@@ -250,12 +252,16 @@ def main():
     p.add_argument("--delivery-epsilon",type=float,default=0.,help="oracle delivery tolerance kWh/slot")
     p.add_argument("--xlsx",type=Path,default=ROOT/"data/manakidis/System_Imbalance_Forecasting_Sensitivity_Analysis_Data_2025.xlsx")
     p.add_argument("--no-plots",action="store_true")
+    p.add_argument("--no-original-benchmarks",action="store_true",
+                   help="Skip automatic original repository baselines for a research-controller run")
     p.add_argument("--mpc-risk",type=float,default=25.,help="For structural variants only; EUR/MWh")
     p.add_argument("--mpc-horizon",type=int,default=32,help="For structural variants only; steps, extended to current SIDC delivery block")
     p.add_argument("--d1-terminal-value",type=float,default=None,help="Optional linear EUR/kWh D1 terminal reward for structural variants")
     p.add_argument("--midnight-value",type=float,default=None,help="Optional linear EUR/kWh MPC midnight reward for structural variants")
     p.add_argument("--mpc-terminal-penalty",type=float,default=.5,help="Legacy target penalty EUR/kWh for structural variants")
     args=p.parse_args()
+    if not args.no_original_benchmarks and any(t in RESEARCH_TEACHERS for t in args.teachers):
+        args.teachers += [t for t in ORIGINAL_BENCHMARKS if t not in args.teachers]
     if (min(args.horizons)<1 or len(set(args.horizons))!=len(args.horizons)
         or len(set(args.teachers))!=len(args.teachers) or len(set(args.salvage))!=len(args.salvage)
         or not np.isfinite(args.salvage).all() or args.seeds<1 or args.time_limit<=0
@@ -303,6 +309,8 @@ def main():
         upper_bound_scope="solver bound for each teacher optimization only; strict delivery conditional; backed proxy not native upper bound",
         causal_salvage="ex-post scoring only; optional structural policy terminal rewards are separately configured",
         rt_tracking_modes=RT_TEACHERS,
+        original_benchmarks=list(ORIGINAL_BENCHMARKS),
+        baseline_scoring="same initial SOC, activation seed, continuous SOC carry, native settlement and common ex-post salvage",
         causal_targets={"causal-joint":float(proto["episode"]["soc_init"]),
                         "causal-joint-aligned":"actual incoming SOC at each delivery-day start; held fixed within day"},
         d1_target="legacy target unless structural variant with optional terminal value",
@@ -331,6 +339,9 @@ def main():
             meta["fit"][season]=fit_meta
             write_json(args.out/"manifest.json",meta)
             def factory(teacher, day, incoming_soc):
+                if teacher in ORIGINAL_BENCHMARKS:
+                    from pv_bess_gym import build_registered_algorithm
+                    return build_registered_algorithm(teacher,env)
                 target=causal_terminal_target(teacher,incoming_soc,proto["episode"]["soc_init"])
                 if teacher in STRUCTURAL_TEACHERS:
                     from run_exp6_native import PilotAgent
