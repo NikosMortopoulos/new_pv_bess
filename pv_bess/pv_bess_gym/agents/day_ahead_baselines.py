@@ -48,6 +48,9 @@ class DayAheadMPCConfig:
     terminal_soc_weight: float = 12.0
     solver: str = "CLARABEL"
     solver_max_iter: int = 20000
+    # Opt-in research settings; original defaults remain unchanged.
+    reserve_buffer_mode: str = "fixed"
+    terminal_energy_value_eur_per_kwh: Optional[float] = None
 
 
 class DayAheadOptimizedDARBCAgent:
@@ -253,8 +256,18 @@ class DayAheadOptimizedDARBCAgent:
         day re-solves the same compiled problem instead of rebuilding it.
         """
         consistent = self.plant_consistent
+        cfg = self.config
+        if cfg.reserve_buffer_mode not in ("fixed", "proportional"):
+            raise ValueError("Invalid reserve buffer mode")
+        terminal_value = cfg.terminal_energy_value_eur_per_kwh
+        if terminal_value is not None and not np.isfinite(terminal_value):
+            raise ValueError("Invalid D1 terminal energy value")
+        cache_key = (n, consistent, cfg.reserve_buffer_mode, terminal_value,
+                     self.reserve_power_cap_kw, self.reserve_soc_buffer_kwh,
+                     cfg.reserve_sustain_hours, cfg.terminal_soc_target, cfg.terminal_soc_weight,
+                     cfg.day_ahead_tracking_penalty_eur_mwh, cfg.throughput_penalty_eur_mwh)
         cache = getattr(self, "_d1_cache", None)
-        if cache is not None and cache[0] == (n, consistent):
+        if cache is not None and cache[0] == cache_key:
             return cache[1], cache[2]
 
         cfg, bat, grid = self.config, self.battery_cfg, self.grid_cfg
@@ -278,6 +291,15 @@ class DayAheadOptimizedDARBCAgent:
         sustain_h = max(dt, cfg.reserve_sustain_hours)
         net_grid_kw = pv + p_dis - p_ch
 
+        # Proportional mode reserves the additional engineering margin only
+        # in proportion to the directional capacity actually committed.
+        # The sustain-energy requirement itself is unchanged.
+        if cfg.reserve_buffer_mode == "proportional":
+            coeff = self.reserve_soc_buffer_kwh / max(self.reserve_power_cap_kw, 1e-9)
+            up_buffer = coeff * cap_up_d1
+            down_buffer = coeff * cap_down_d1
+        else:
+            up_buffer = down_buffer = self.reserve_soc_buffer_kwh
         constraints = [
             energy[0] == e_init,
             energy >= e_min,
@@ -291,8 +313,8 @@ class DayAheadOptimizedDARBCAgent:
             p_ch + cap_down_d1 <= bat.p_pcs_kw,
             net_grid_kw <= grid.export_cap_kw,
             net_grid_kw >= -grid.import_cap_kw,
-            energy[:-1] >= e_min + self.reserve_soc_buffer_kwh + (sustain_h / eta) * cap_up_d1,
-            energy[:-1] <= e_max - self.reserve_soc_buffer_kwh - (sustain_h * eta) * cap_down_d1,
+            energy[:-1] >= e_min + up_buffer + (sustain_h / eta) * cap_up_d1,
+            energy[:-1] <= e_max - down_buffer - (sustain_h * eta) * cap_down_d1,
         ]
         aux_unserved_cost = 0.0
         if not consistent:
@@ -341,13 +363,15 @@ class DayAheadOptimizedDARBCAgent:
         )
         target_energy = cfg.terminal_soc_target * bat.e_max_kwh
         terminal_penalty = cfg.terminal_soc_weight * cp.square((energy[-1] - target_energy) / bat.e_max_kwh)
-        problem = cp.Problem(cp.Maximize(revenue - penalty - terminal_penalty - aux_unserved_cost), constraints)
+        terminal_term = (-terminal_penalty if terminal_value is None else
+                         terminal_value * (energy[-1] - target_energy))
+        problem = cp.Problem(cp.Maximize(revenue - penalty + terminal_term - aux_unserved_cost), constraints)
         handles = {
             "pv": pv, "dam": dam, "up_sum": up_sum, "down_sum": down_sum, "e_init": e_init,
             "schedule": schedule, "cap_up": cap_up_d1, "cap_down": cap_down_d1,
             "p_dis": p_dis, "p_ch": p_ch, "imbalance_abs": imbalance_abs,
         }
-        self._d1_cache = ((n, consistent), problem, handles)
+        self._d1_cache = (cache_key, problem, handles)
         return problem, handles
 
     def _build_d1_plan(self, obs: dict[str, np.ndarray]) -> dict[str, Any]:
@@ -355,6 +379,7 @@ class DayAheadOptimizedDARBCAgent:
         # PV forecast behind the plan, kept for the rev1 intraday reference (A1).
         self._d1_pv_kw = self._episode_forecast_pv_kw(obs).astype(float)
         result = self._solve_d1_cooptimization(obs)
+        self.d1_fallback = int(result is None)
         if result is not None:
             return result
         schedule = self._fallback_day_ahead_schedule(obs)
