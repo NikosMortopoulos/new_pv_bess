@@ -19,7 +19,11 @@ from oracle_teacher import solve_inventory_oracle
 STARTS = dict(winter="2025-02-20", spring="2025-05-15",
               summer="2025-08-01", autumn="2025-09-15")
 TEST_CUTOFF = "2025-10-01"
-STRUCTURAL_TEACHERS = ("causal-joint-backed", "causal-joint-buffer", "causal-joint-both")
+RT_TEACHERS = {"causal-joint-rt-gate":"gate", "causal-joint-rt-all":"all"}
+STRUCTURAL_TEACHERS = ("causal-joint-backed", "causal-joint-buffer", "causal-joint-both", *RT_TEACHERS)
+RT_COUNTERS = ("rt_tracking_steps","rt_tracking_corrections","rt_priority_conflicts",
+               "rt_min_abs_imbalance_kwh","rt_pre_projection_abs_imbalance_kwh",
+               "rt_post_projection_abs_imbalance_kwh","rt_projection_kwh")
 CAUSAL_TEACHERS = ("causal-joint", "causal-joint-aligned", *STRUCTURAL_TEACHERS)
 TEACHERS = ("oracle-deliver", "backed-proxy", "oracle-unrestricted", *CAUSAL_TEACHERS)
 KEYS = ["season", "origin", "horizon_days", "activation_seed", "teacher",
@@ -122,14 +126,22 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
         r["mpc_midnight_value_eur_per_kwh"] = getattr(agent,"midnight_value",None)
         for k in ("solve_failures","id_failures","guard_interventions","fallback_steps",
                   "d1_fallback","sidc_rejected","sidc_no_trade_fallback_failures",
-                  "planned_sidc_abs_imbalance_kwh","sidc_plans_checked"):
+                  "planned_sidc_abs_imbalance_kwh","sidc_plans_checked",*RT_COUNTERS):
             if hasattr(agent,k): r[k] = getattr(agent,k)
         cash = sum(r[k] for k in COMPONENTS[:5])-r["degradation_eur"]-r["penalties_eur"]
         if not np.isclose(cash, r["profit_eur"], atol=1e-5, rtol=1e-7):
             raise RuntimeError("Native cash reconciliation failed")
         soc = float(r["final_soc"])
+        trace=pd.DataFrame(monitored.records)
+        tracking=getattr(agent,"rt_tracking_records",[])
+        if tracking:
+            rt=pd.DataFrame(tracking).rename(columns=lambda c:c if c=="t" else "rt_"+c)
+            trace=trace.merge(rt,on="t",how="left",validate="one_to_one")
+            mask=trace["rt_min_abs_imbalance_kwh"].notna()
+            r["rt_actual_abs_imbalance_kwh"]=float(trace.loc[mask,"absolute_imbalance_kwh"].sum())
+            r["rt_actual_minus_min_abs_imbalance_kwh"]=float((trace.loc[mask,"absolute_imbalance_kwh"]-trace.loc[mask,"rt_min_abs_imbalance_kwh"]).sum())
         daily.append(r)
-        pd.DataFrame(monitored.records).to_csv(folder/f"native_steps_{i+1}.csv",index=False)
+        trace.to_csv(folder/f"native_steps_{i+1}.csv",index=False)
     pd.DataFrame(daily).to_csv(folder/"native_daily.csv",index=False)
     return dict(native_cash_eur=sum(r["profit_eur"] for r in daily),
                 native_final_soc=soc,
@@ -143,7 +155,8 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
                 native_solve_failures=sum(r.get("solve_failures",0) for r in daily),
                 **{"native_"+k:sum(r.get(k,0) for r in daily) for k in
                    ("d1_fallback","sidc_rejected","sidc_no_trade_fallback_failures",
-                    "planned_sidc_abs_imbalance_kwh","sidc_plans_checked")},
+                    "planned_sidc_abs_imbalance_kwh","sidc_plans_checked",*RT_COUNTERS,
+                    "rt_actual_abs_imbalance_kwh","rt_actual_minus_min_abs_imbalance_kwh")},
                 **{"native_"+k:sum(r[k] for r in daily) for k in COMPONENTS})
 
 
@@ -288,7 +301,8 @@ def main():
         horizons=args.horizons,soc_grid=socs,teachers=args.teachers,seeds=seeds,salvage=args.salvage,
         delivery_epsilon_kwh=args.delivery_epsilon,solver_time_limit_s=args.time_limit,mip_gap=args.mip_gap,
         upper_bound_scope="solver bound for each teacher optimization only; strict delivery conditional; backed proxy not native upper bound",
-        causal_salvage="ex-post scoring only, original_joint control law; aligned variant changes soft MPC target",
+        causal_salvage="ex-post scoring only; optional structural policy terminal rewards are separately configured",
+        rt_tracking_modes=RT_TEACHERS,
         causal_targets={"causal-joint":float(proto["episode"]["soc_init"]),
                         "causal-joint-aligned":"actual incoming SOC at each delivery-day start; held fixed within day"},
         d1_target="legacy target unless structural variant with optional terminal value",
@@ -321,10 +335,10 @@ def main():
                 if teacher in STRUCTURAL_TEACHERS:
                     from run_exp6_native import PilotAgent
                     agent=PilotAgent(env,fs,caches[day],[],"original",True,True,value,target,args.mpc_risk,
-                        backed_trade=teacher in ("causal-joint-backed","causal-joint-both"),
+                        backed_trade=teacher in ("causal-joint-backed","causal-joint-both",*RT_TEACHERS),
                         horizon_steps=args.mpc_horizon,terminal_penalty=args.mpc_terminal_penalty,
-                        midnight_value=args.midnight_value)
-                    if teacher in ("causal-joint-buffer","causal-joint-both"):
+                        midnight_value=args.midnight_value,rt_tracking=RT_TEACHERS.get(teacher,"off"))
+                    if teacher in ("causal-joint-buffer","causal-joint-both",*RT_TEACHERS):
                         agent.config.reserve_buffer_mode="proportional"
                     agent.config.terminal_energy_value_eur_per_kwh=args.d1_terminal_value
                     return agent
