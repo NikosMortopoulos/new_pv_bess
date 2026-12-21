@@ -19,7 +19,8 @@ from oracle_teacher import solve_inventory_oracle
 STARTS = dict(winter="2025-02-20", spring="2025-05-15",
               summer="2025-08-01", autumn="2025-09-15")
 TEST_CUTOFF = "2025-10-01"
-CAUSAL_TEACHERS = ("causal-joint", "causal-joint-aligned")
+STRUCTURAL_TEACHERS = ("causal-joint-backed", "causal-joint-buffer", "causal-joint-both")
+CAUSAL_TEACHERS = ("causal-joint", "causal-joint-aligned", *STRUCTURAL_TEACHERS)
 TEACHERS = ("oracle-deliver", "backed-proxy", "oracle-unrestricted", *CAUSAL_TEACHERS)
 KEYS = ["season", "origin", "horizon_days", "activation_seed", "teacher",
         "salvage_eur_kwh"]
@@ -94,7 +95,7 @@ def causal_terminal_target(teacher, incoming_soc, fixed_target):
     """Align the soft joint-MPC target to the actual incoming daily SOC."""
     if teacher == "causal-joint-aligned":
         return float(incoming_soc)
-    if teacher == "causal-joint":
+    if teacher == "causal-joint" or teacher in STRUCTURAL_TEACHERS:
         return float(fixed_target)
     raise ValueError(f"Unknown causal teacher {teacher}")
 
@@ -117,7 +118,11 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
             r["mpc_terminal_soc_error"] = float(r["final_soc"])-float(target)
         cfg = getattr(agent, "config", None)
         r["d1_terminal_soc_target"] = getattr(cfg, "terminal_soc_target", None)
-        for k in ("solve_failures","id_failures","guard_interventions","fallback_steps"):
+        r["d1_terminal_energy_value_eur_per_kwh"] = getattr(cfg,"terminal_energy_value_eur_per_kwh",None)
+        r["mpc_midnight_value_eur_per_kwh"] = getattr(agent,"midnight_value",None)
+        for k in ("solve_failures","id_failures","guard_interventions","fallback_steps",
+                  "d1_fallback","sidc_rejected","sidc_no_trade_fallback_failures",
+                  "planned_sidc_abs_imbalance_kwh","sidc_plans_checked"):
             if hasattr(agent,k): r[k] = getattr(agent,k)
         cash = sum(r[k] for k in COMPONENTS[:5])-r["degradation_eur"]-r["penalties_eur"]
         if not np.isclose(cash, r["profit_eur"], atol=1e-5, rtol=1e-7):
@@ -136,6 +141,9 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
                 native_activation_requested_kwh=sum(r["activation_requested_kwh"] for r in daily),
                 native_activation_delivered_kwh=sum(r["activation_delivered_kwh"] for r in daily),
                 native_solve_failures=sum(r.get("solve_failures",0) for r in daily),
+                **{"native_"+k:sum(r.get(k,0) for r in daily) for k in
+                   ("d1_fallback","sidc_rejected","sidc_no_trade_fallback_failures",
+                    "planned_sidc_abs_imbalance_kwh","sidc_plans_checked")},
                 **{"native_"+k:sum(r[k] for r in daily) for k in COMPONENTS})
 
 
@@ -229,12 +237,21 @@ def main():
     p.add_argument("--delivery-epsilon",type=float,default=0.,help="oracle delivery tolerance kWh/slot")
     p.add_argument("--xlsx",type=Path,default=ROOT/"data/manakidis/System_Imbalance_Forecasting_Sensitivity_Analysis_Data_2025.xlsx")
     p.add_argument("--no-plots",action="store_true")
+    p.add_argument("--mpc-risk",type=float,default=25.,help="For structural variants only; EUR/MWh")
+    p.add_argument("--mpc-horizon",type=int,default=32,help="For structural variants only; steps, extended to current SIDC delivery block")
+    p.add_argument("--d1-terminal-value",type=float,default=None,help="Optional linear EUR/kWh D1 terminal reward for structural variants")
+    p.add_argument("--midnight-value",type=float,default=None,help="Optional linear EUR/kWh MPC midnight reward for structural variants")
+    p.add_argument("--mpc-terminal-penalty",type=float,default=.5,help="Legacy target penalty EUR/kWh for structural variants")
     args=p.parse_args()
     if (min(args.horizons)<1 or len(set(args.horizons))!=len(args.horizons)
         or len(set(args.teachers))!=len(args.teachers) or len(set(args.salvage))!=len(args.salvage)
         or not np.isfinite(args.salvage).all() or args.seeds<1 or args.time_limit<=0
         or args.mip_gap<0 or args.delivery_epsilon<0):
         p.error("Invalid horizons, teachers, salvage or solver settings")
+    if (not 1<=args.mpc_horizon<=32 or not np.isfinite(args.mpc_risk) or args.mpc_risk<0
+        or not np.isfinite(args.mpc_terminal_penalty) or args.mpc_terminal_penalty<0
+        or any(v is not None and not np.isfinite(v) for v in (args.d1_terminal_value,args.midnight_value))):
+        p.error("Invalid structural MPC parameters")
     if args.seasons is not None and not args.seasonal:
         p.error("--seasons requires --seasonal")
     if args.seasons is not None and len(set(args.seasons))!=len(args.seasons):
@@ -274,7 +291,12 @@ def main():
         causal_salvage="ex-post scoring only, original_joint control law; aligned variant changes soft MPC target",
         causal_targets={"causal-joint":float(proto["episode"]["soc_init"]),
                         "causal-joint-aligned":"actual incoming SOC at each delivery-day start; held fixed within day"},
-        d1_target="unchanged original D-1 QP configuration for both policies",
+        d1_target="legacy target unless structural variant with optional terminal value",
+        structural_parameters=dict(risk=args.mpc_risk,horizon_steps=args.mpc_horizon,
+            d1_terminal_value=args.d1_terminal_value,midnight_value=args.midnight_value,
+            terminal_penalty=args.mpc_terminal_penalty,
+            backing="strict nominal net delivery on new SIDC block; reject trade on solve failure",
+            buffer="directional proportional extra reserve buffer; sustain requirement unchanged"),
         carry="native final SOC only; daily commercial/activation/controller reset",
         information="offline oracle sees future outcomes; no oracle inputs used by causal policy",
         files={str(f.relative_to(ROOT)):file_hash(f) for f in sorted(signals.glob("*")) if f.is_file()},
@@ -296,6 +318,16 @@ def main():
             write_json(args.out/"manifest.json",meta)
             def factory(teacher, day, incoming_soc):
                 target=causal_terminal_target(teacher,incoming_soc,proto["episode"]["soc_init"])
+                if teacher in STRUCTURAL_TEACHERS:
+                    from run_exp6_native import PilotAgent
+                    agent=PilotAgent(env,fs,caches[day],[],"original",True,True,value,target,args.mpc_risk,
+                        backed_trade=teacher in ("causal-joint-backed","causal-joint-both"),
+                        horizon_steps=args.mpc_horizon,terminal_penalty=args.mpc_terminal_penalty,
+                        midnight_value=args.midnight_value)
+                    if teacher in ("causal-joint-buffer","causal-joint-both"):
+                        agent.config.reserve_buffer_mode="proportional"
+                    agent.config.terminal_energy_value_eur_per_kwh=args.d1_terminal_value
+                    return agent
                 return make_agent("original_joint",env,fs,caches[day],[],[],value,target)
         for o in os:
             for h in args.horizons:
