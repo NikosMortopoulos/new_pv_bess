@@ -1,4 +1,4 @@
-"""Experiment 15A/B: learn midnight, intraday and D1 continuation values.
+"""Experiment 15A/B/C: learn midnight, intraday and D1 continuation values.
 
 No learned controller is deployed by this experiment. Train March-July; validate
 August-September; never use October-December or protocol held-out days.
@@ -51,7 +51,8 @@ def select_origins(env,proto,horizon,train_count,val_count):
             candidates.append((date.isoformat(),days))
             last_end=date+dt.timedelta(days=horizon-1)
         count=train_count if split=="train" else val_count
-        if len(candidates)<count:
+        if count==0: count=len(candidates)  # all disjoint eligible windows
+        if count<1 or len(candidates)<count:
             raise RuntimeError(f"Too few disjoint eligible windows for month {month}: {len(candidates)} < {count}")
         for i in np.linspace(0,len(candidates)-1,count,dtype=int):
             date,days=candidates[i]
@@ -327,7 +328,11 @@ def fit_extra(extra,args,capacity):
     model.update(feature_names=cols,soc_knots=args.intraday_soc_grid,reference_soc=.5,
                  teacher=args.teacher,target="remaining in-day native cash excluding DAM and capacity, plus linear tail salvage")
     write_json(out/"intraday_model.json",model)
-    preds={"ridge":predict_curve(model,X.to_numpy(float),ref),
+    slot=y.index.get_level_values("branch_slot")
+    slot_mean=np.stack([Y[train & (slot==t)].mean(axis=0) for t in slot])
+    write_json(out/"intraday_time_mean.json",dict(soc_knots=args.intraday_soc_grid,
+        values_by_slot={str(int(t)):Y[train & (slot==t)].mean(axis=0).tolist() for t in sorted(set(slot))}))
+    preds={"ridge":predict_curve(model,X.to_numpy(float),ref),"time_mean_curve":slot_mean,
            "mean_curve":np.broadcast_to(Y[train].mean(axis=0),Y.shape),
            "linear_salvage":np.broadcast_to(args.seed_terminal_eur_kwh*capacity*(np.asarray(args.intraday_soc_grid)-.5),Y.shape)}
     rows=[]; slopes=[]
@@ -388,19 +393,24 @@ def main():
     p.add_argument("--out",type=Path,required=True)
     p.add_argument("--teacher",choices=TEACHERS,default=TEACHERS[0])
     p.add_argument("--horizon",type=int,choices=[1,2,3],default=2)
-    p.add_argument("--train-per-month",type=int,default=4)
-    p.add_argument("--val-per-month",type=int,default=4)
+    p.add_argument("--train-per-month",type=int,default=4,help="0 selects every disjoint eligible window")
+    p.add_argument("--val-per-month",type=int,default=4,help="0 selects every disjoint eligible window")
     p.add_argument("--soc-grid",type=float,nargs="+",default=[.05,.2,.35,.5,.65,.8,.95])
     p.add_argument("--seeds",type=int,default=1)
     p.add_argument("--degradation-eur-mwh",type=float,default=20.)
     p.add_argument("--seed-terminal-eur-kwh",type=float,default=.10626)
     p.add_argument("--ridge-alpha",type=float,default=20.)
     p.add_argument("--xlsx",type=Path,default=ROOT/"data/manakidis/System_Imbalance_Forecasting_Sensitivity_Analysis_Data_2025.xlsx")
+    p.add_argument("--feasible-mpc",action="store_true",help="Opt-in Exp15C native-transition feasibility fixes")
+    p.add_argument("--dense-origins",action="store_true",help="Allow prior completed train dates in causal forecast fit; still exclude current block and validation/test")
+    p.add_argument("--feasibility-audit",action="store_true",help="Paired original/fixed teacher audit on validation days, no value fitting")
     p.add_argument("--all-values",action="store_true",help="Collect and train intraday and D1 flexibility values too")
     p.add_argument("--intraday-slots",type=int,nargs="+",default=[24,48,72])
     p.add_argument("--intraday-soc-grid",type=float,nargs="+",default=[.05,.275,.5,.725,.95])
     p.add_argument("--smoke",action="store_true",help="One origin/month, three SOCs, one delivery day; pipeline test only")
     args=p.parse_args()
+    if args.feasibility_audit and (args.all_values or args.dense_origins):
+        p.error("Audit is separate from value training and dense forecasts")
     if args.smoke:
         args.train_per_month=args.val_per_month=args.horizon=1
         args.soc_grid=[.05,.5,.95]
@@ -410,7 +420,7 @@ def main():
     if args.all_values and (len(args.intraday_soc_grid)<3 or .5 not in args.intraday_soc_grid or not np.isfinite(args.intraday_soc_grid).all() or not all(0<t<96 and t%2==0 for t in args.intraday_slots) or len(set(args.intraday_slots))!=len(args.intraday_slots)):
         p.error("Invalid intraday SOC grid or branch slots (must be reoptimization gates)")
     if (len(socs)<3 or not np.isfinite(socs).all() or .5 not in socs or
-        min(args.train_per_month,args.val_per_month,args.seeds)<1 or
+        min(args.train_per_month,args.val_per_month)<0 or args.seeds<1 or
         not np.isfinite([args.degradation_eur_mwh,args.seed_terminal_eur_kwh,args.ridge_alpha]).all() or
         min(args.degradation_eur_mwh,args.seed_terminal_eur_kwh)<0 or args.ridge_alpha<=0):
         p.error("Invalid SOC, counts, degradation or model parameters")
@@ -436,16 +446,23 @@ def main():
         label="realized native cash over consecutive days + linear tail salvage; relative to SOC .5 under same seed/origin; no initial energy subtraction",
         teacher_policy="linear seed terminal reward in original D1 and in-day MPC; learned models not deployed",
         protocol_sha256=file_hash(ROOT/"configs/journal.yaml"),workbook_sha256=file_hash(args.xlsx),
+        feasibility_recovery=args.feasible_mpc,feasibility_audit=args.feasibility_audit,dense_origins=args.dense_origins,
         all_values=args.all_values,intraday_slots=args.intraday_slots,intraday_soc_grid=args.intraday_soc_grid,
         d1_target="same-day downstream actual cash excluding DAM and reserve capacity, no terminal salvage",
         intraday_target="replayed prefix then SOC intervention at a reoptimization gate; remaining controllable native cash plus linear tail salvage",fit={})
     write_json(args.out/"manifest.json",meta)
     features=[]; rows=[]
     extra={"d1":[],"intraday":[],"intraday_context":[]}
+    audit_rows=[]
     for month in MONTHS:
         block=[r for r in origins if r["month"]==month]
+        if args.feasibility_audit and month<=7: continue
         days=sorted({d for r in block for d in r["days"]})
-        clf,delta,value,fit_meta=fit_for_block(env,fs,proto,days,excluded)
+        # A dense sample of label dates leaves too few separate historical
+        # forecast dates. Prior completed TRAIN dates may be reused by the
+        # causal forecaster; the block cutoff and 14-day purge still apply.
+        forecast_excluded=set(days) if args.dense_origins else excluded
+        clf,delta,value,fit_meta=fit_for_block(env,fs,proto,days,forecast_excluded)
         meta["fit"][str(month)]=fit_meta
         regime_trace={}
         caches={d:cache_day(fs,clf,delta,env,d,regime_trace=regime_trace) for d in days}
@@ -458,17 +475,36 @@ def main():
             for key,(dam,_) in cache.items():
                 probs=regime_trace[key]; stats=downside_statistics(dam[:len(probs)],probs,samples)
                 risk_cache[key]=(stats,directional_penalties(stats,25.,25.,1.))
-        def agent_for(day,incoming_soc):
+        def agent_for(day,incoming_soc,fix=None):
+            enabled=args.feasible_mpc if fix is None else bool(fix)
             informed=args.teacher!="causal-joint-rt-all"
             a=PilotAgent(env,fs,caches[day],[],"original",True,True,value,.5,25.,
                 backed_trade=True,rt_tracking="all",imbalance_reward=not informed,
                 downside_cache=risk_cache if informed else None,
                 counterfactual=args.teacher=="causal-joint-cf-redistribute",
-                midnight_value=args.seed_terminal_eur_kwh)
+                midnight_value=args.seed_terminal_eur_kwh,feasibility_recovery=enabled)
             a.config.reserve_buffer_mode="proportional"
+            a.config.feasibility_recovery=enabled
             a.config.terminal_energy_value_eur_per_kwh=args.seed_terminal_eur_kwh
             a.config.throughput_penalty_eur_mwh+=args.degradation_eur_mwh
             return a
+        if args.feasibility_audit:
+            for r in block:
+                for seed in seeds:
+                    for soc in socs:
+                        for enabled in (False,True):
+                            tag="fixed" if enabled else "original"
+                            folder=args.out/"audit"/r["origin"]/f"seed{seed}_soc{soc:g}_{tag}"
+                            folder.mkdir(parents=True,exist_ok=False)
+                            result=native_rollout(env,r["days"],seed,soc,lambda d,s:agent_for(d,s,enabled),folder)
+                            adjusted=result["native_cash_eur"]+args.seed_terminal_eur_kwh*bat.e_max_kwh*(result["native_final_soc"]-soc)
+                            audit_rows.append(dict(origin=r["origin"],activation_seed=seed,initial_soc=soc,
+                                policy=tag,horizon_days=args.horizon,adjusted_eur=adjusted,**result))
+                            print(f"{r['origin']} SOC={soc:.2f} {tag}: dispatch failures={result['native_dispatch_failures']} "
+                                  f"D1 fallbacks={result['native_d1_fallback']} adjusted={adjusted:.2f}",flush=True)
+                            pd.DataFrame(audit_rows).to_csv(args.out/"feasibility_audit.csv",index=False)
+            write_json(args.out/"manifest.json",meta)
+            continue
         for r in block:
             for kind in CONTEXTS:
                 features.append(context_row(fs,env,r["days"][0],kind))
@@ -492,6 +528,19 @@ def main():
             if args.all_values:
                 collect_extra(env,fs,agent_for,r,seeds,socs,args,extra)
         write_json(args.out/"manifest.json",meta)
+    if args.feasibility_audit:
+        a=pd.DataFrame(audit_rows)
+        metrics=["native_solve_failures","native_dispatch_failures","native_sidc_dispatch_recovered",
+                 "native_d1_fallback","native_sidc_rejected","native_shortfall_mwh","native_abs_imbalance_kwh",
+                 "native_rt_actual_minus_min_abs_imbalance_kwh","native_ac_throughput_kwh","adjusted_eur"]
+        a.groupby(["initial_soc","policy"])[metrics].mean().to_csv(args.out/"feasibility_summary.csv")
+        keys=["origin","activation_seed","initial_soc"]
+        pairs=a.pivot(index=keys,columns="policy",values=metrics)
+        delta=pairs.xs("fixed",axis=1,level=1)-pairs.xs("original",axis=1,level=1)
+        delta.to_csv(args.out/"feasibility_paired_delta.csv")
+        print(delta.mean().to_string(),flush=True)
+        meta.update(complete=True,points=len(a));write_json(args.out/"manifest.json",meta)
+        return
     fit_and_evaluate(pd.DataFrame(rows),pd.DataFrame(features),socs,bat.e_max_kwh,args.ridge_alpha,args.seed_terminal_eur_kwh,args.out)
     if args.all_values: fit_extra(extra,args,bat.e_max_kwh)
     meta.update(complete=True,points=len(rows),extra_counts={k:len(v) for k,v in extra.items()});write_json(args.out/"manifest.json",meta)
@@ -499,3 +548,4 @@ def main():
 
 if __name__=="__main__":
     main()
+
