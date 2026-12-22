@@ -133,8 +133,13 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
         r["mpc_midnight_value_eur_per_kwh"] = getattr(agent,"midnight_value",None)
         for k in ("solve_failures","id_failures","guard_interventions","fallback_steps",
                   "d1_fallback","sidc_rejected","sidc_no_trade_fallback_failures",
+                  "dispatch_failures","sidc_dispatch_recovered","d1_solver_retry",
                   "planned_sidc_abs_imbalance_kwh","sidc_plans_checked",*RT_COUNTERS,*CF_COUNTERS):
             if hasattr(agent,k): r[k] = getattr(agent,k)
+        if hasattr(agent,"d1_solver_status"): r["d1_solver_status"]=agent.d1_solver_status
+        feasibility=getattr(agent,"feasibility_records",[])
+        if feasibility:
+            pd.DataFrame(feasibility).to_csv(folder/f"feasibility_{i+1}.csv",index=False)
         cash = sum(r[k] for k in COMPONENTS[:5])-r["degradation_eur"]-r["penalties_eur"]
         if not np.isclose(cash, r["profit_eur"], atol=1e-5, rtol=1e-7):
             raise RuntimeError("Native cash reconciliation failed")
@@ -177,6 +182,7 @@ def native_rollout(env, days, seed, soc, agent_for, folder):
                 native_solve_failures=sum(r.get("solve_failures",0) for r in daily),
                 **{"native_"+k:sum(r.get(k,0) for r in daily) for k in
                    ("d1_fallback","sidc_rejected","sidc_no_trade_fallback_failures",
+                  "dispatch_failures","sidc_dispatch_recovered","d1_solver_retry",
                     "planned_sidc_abs_imbalance_kwh","sidc_plans_checked",*RT_COUNTERS,*CF_COUNTERS,
                     "rt_actual_abs_imbalance_kwh","rt_actual_minus_min_abs_imbalance_kwh")},
                 **{"native_"+k:sum(r[k] for r in daily) for k in COMPONENTS})
@@ -510,3 +516,4 @@ def main():
 
 if __name__=="__main__":
     main()
+
