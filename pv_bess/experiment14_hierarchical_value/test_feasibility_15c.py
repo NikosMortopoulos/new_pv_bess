@@ -43,6 +43,26 @@ class FeasibilityTests(unittest.TestCase):
         np.testing.assert_allclose(e.value,e0,atol=2e-4)
         np.testing.assert_allclose(m.value,0.,atol=2e-4)
 
+    def test_cycling_penalty_is_objective_only(self):
+        # One native step with forced 100 kW discharge and no decision margin.
+        # Economic objective must decrease exactly by 40 EUR/MWh * .025 MWh.
+        diag0,diag40={},{}
+        e0=self.bat.e_max_kwh*.5
+        a=np.zeros(1)
+        self.bat.deg_eur_per_kwh_throughput=.02
+        def solve(penalty,diag):
+            return solve_in_day(self.bat,self.grid,self.dt,a,a,a,e0,e0,0.,0.,0.,
+                0,.1,np.array([99.]),25.,None,midnight_value=.1,
+                current_tracking_interval=(100.,100.),imbalance_reward=False,
+                native_options=self.options(.5,(100.,100.)),enforce_import_feasibility=True,
+                cycling_penalty_eur_mwh=penalty,diagnostics=diag)
+        q0,_=solve(0.,diag0)
+        q40,_=solve(40.,diag40)
+        np.testing.assert_allclose(q0,q40,atol=2e-4)
+        self.assertAlmostEqual(diag0["objective"]-diag40["objective"],1.,places=4)
+        self.assertAlmostEqual(diag40["planned_ac_throughput_kwh"],25.,places=4)
+        self.assertAlmostEqual(self.bat.deg_eur_per_kwh_throughput,.02)
+
     def test_backing_not_relaxed(self):
         e0=self.bat.e_max_kwh*.5
         a=np.zeros(self.n)
