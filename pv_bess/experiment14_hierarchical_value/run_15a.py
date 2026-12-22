@@ -1,4 +1,4 @@
-"""Experiment 15A/B/C: learn midnight, intraday and D1 continuation values.
+"""Experiment 15A/B/C/E: learn midnight, intraday and D1 continuation values.
 
 No learned controller is deployed by this experiment. Train March-July; validate
 August-September; never use October-December or protocol held-out days.
@@ -398,6 +398,7 @@ def main():
     p.add_argument("--soc-grid",type=float,nargs="+",default=[.05,.2,.35,.5,.65,.8,.95])
     p.add_argument("--seeds",type=int,default=1)
     p.add_argument("--degradation-eur-mwh",type=float,default=20.)
+    p.add_argument("--cycling-penalty-eur-mwh",type=float,default=0.,help="Additional MPC regularization, not settled degradation")
     p.add_argument("--seed-terminal-eur-kwh",type=float,default=.10626)
     p.add_argument("--ridge-alpha",type=float,default=20.)
     p.add_argument("--xlsx",type=Path,default=ROOT/"data/manakidis/System_Imbalance_Forecasting_Sensitivity_Analysis_Data_2025.xlsx")
@@ -421,8 +422,8 @@ def main():
         p.error("Invalid intraday SOC grid or branch slots (must be reoptimization gates)")
     if (len(socs)<3 or not np.isfinite(socs).all() or .5 not in socs or
         min(args.train_per_month,args.val_per_month)<0 or args.seeds<1 or
-        not np.isfinite([args.degradation_eur_mwh,args.seed_terminal_eur_kwh,args.ridge_alpha]).all() or
-        min(args.degradation_eur_mwh,args.seed_terminal_eur_kwh)<0 or args.ridge_alpha<=0):
+        not np.isfinite([args.degradation_eur_mwh,args.cycling_penalty_eur_mwh,args.seed_terminal_eur_kwh,args.ridge_alpha]).all() or
+        min(args.degradation_eur_mwh,args.cycling_penalty_eur_mwh,args.seed_terminal_eur_kwh)<0 or args.ridge_alpha<=0):
         p.error("Invalid SOC, counts, degradation or model parameters")
     proto=load_protocol(ROOT/"configs/journal.yaml")
     env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=args.degradation_eur_mwh)
@@ -441,6 +442,9 @@ def main():
     except (OSError,subprocess.CalledProcessError): commit=None
     meta=dict(complete=False,commit=commit,teacher=args.teacher,origins=origins,soc_grid=socs,
         seeds=seeds,horizon_days=args.horizon,degradation_eur_mwh=args.degradation_eur_mwh,
+        cycling_penalty_eur_mwh=args.cycling_penalty_eur_mwh,
+        in_day_total_throughput_penalty_eur_mwh=args.degradation_eur_mwh+args.cycling_penalty_eur_mwh,
+        cycling_penalty_accounting="MPC objective regularization only; realized cash labels use native degradation, not additional penalty",
         seed_terminal_eur_kwh=args.seed_terminal_eur_kwh,midnight_context="T-70min publication gated",
         early_context="48h before delivery day; diagnostic, not exact D1 gate",
         label="realized native cash over consecutive days + linear tail salvage; relative to SOC .5 under same seed/origin; no initial energy subtraction",
@@ -482,7 +486,8 @@ def main():
                 backed_trade=True,rt_tracking="all",imbalance_reward=not informed,
                 downside_cache=risk_cache if informed else None,
                 counterfactual=args.teacher=="causal-joint-cf-redistribute",
-                midnight_value=args.seed_terminal_eur_kwh,feasibility_recovery=enabled)
+                midnight_value=args.seed_terminal_eur_kwh,feasibility_recovery=enabled,
+                cycling_penalty_eur_mwh=args.cycling_penalty_eur_mwh)
             a.config.reserve_buffer_mode="proportional"
             a.config.feasibility_recovery=enabled
             a.config.terminal_energy_value_eur_per_kwh=args.seed_terminal_eur_kwh
@@ -543,6 +548,17 @@ def main():
         return
     fit_and_evaluate(pd.DataFrame(rows),pd.DataFrame(features),socs,bat.e_max_kwh,args.ridge_alpha,args.seed_terminal_eur_kwh,args.out)
     if args.all_values: fit_extra(extra,args,bat.e_max_kwh)
+    # Make the teacher policy identifiable even when models are copied alone.
+    settings={k:meta[k] for k in ("teacher","degradation_eur_mwh","cycling_penalty_eur_mwh",
+              "in_day_total_throughput_penalty_eur_mwh","feasibility_recovery","seed_terminal_eur_kwh")}
+    for name in ("models.json","intraday_model.json","intraday_time_mean.json","d1_model.json"):
+        path=args.out/name
+        if not path.exists(): continue
+        model=json.loads(path.read_text(encoding="utf-8"))
+        if name=="models.json":
+            for entry in model.values(): entry["teacher_settings"]=settings
+        else: model["teacher_settings"]=settings
+        write_json(path,model)
     meta.update(complete=True,points=len(rows),extra_counts={k:len(v) for k,v in extra.items()});write_json(args.out/"manifest.json",meta)
 
 
