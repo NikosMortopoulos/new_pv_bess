@@ -7,6 +7,7 @@ foresight); actual in-day MPC is causal under existing observation assumptions.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from pathlib import Path
 
@@ -98,7 +99,25 @@ def mean_path(paths):
     return dict(out,day=-1,weight=1.)
 
 
-def physical_path(bat,grid,dt,pv,e0,cu,cd,activation,*,reserve_buffer=None,enforce_import_feasibility=False):
+def native_current_options(battery, dt, activation, interval):
+    """Exact native state transitions for feasible current commands.
+    Singleton tracking interval is exact; use five points plus zero on plateaus.
+    No future realized data or mutation of the actual battery.
+    """
+    lo,hi=map(float,interval)
+    commands=np.unique(np.r_[np.linspace(lo,hi,5),np.clip(0.,lo,hi)])
+    result=[]
+    for q in commands:
+        b=copy.copy(battery)
+        step=b.step(float(q+activation),dt)
+        if not np.isclose(step["p_real_kw"],q+activation,atol=2e-5,rtol=0.):
+            raise RuntimeError("Current tracking interval not physically executable")
+        result.append((float(q),float(step["e1_kwh"])))
+    return np.asarray(result,float)
+
+
+def physical_path(bat,grid,dt,pv,e0,cu,cd,activation,*,reserve_buffer=None,enforce_import_feasibility=False,
+                  native_options=None):
     """Nominal-efficiency mixed-integer path, exact direction and PCC clipping."""
     pv=np.asarray(pv,float); n=len(pv)
     P,E=bat.p_pcs_kw,bat.e_max_kwh
@@ -109,12 +128,40 @@ def physical_path(bat,grid,dt,pv,e0,cu,cd,activation,*,reserve_buffer=None,enfor
     dis,ch=cp.Variable(n,nonneg=True),cp.Variable(n,nonneg=True)
     z=cp.Variable(n,boolean=True); energy=cp.Variable(n+1)
     margin=max(bat.taper_margin_soc*E,1e-6)
-    cons=[q>=-P+cd,q<=P-cu,actual>=-P,actual<=P,
+    cons=[actual>=-P,actual<=P,
           dis-ch==actual+aux,dis<=(P+aux)*z,ch<=(P+aux)*(1-z),
-          energy[0]==float(np.clip(e0,emin,emax)),energy>=emin,energy<=emax,
-          energy[1:]==sd*(energy[:-1]-dt/eta*dis+dt*eta*ch),
-          actual<=P/margin*(energy[:-1]-emin),
-          -actual<=P/margin*(emax-energy[:-1])]
+          energy[0]==float(np.clip(e0,emin,emax)),energy>=emin,energy<=emax]
+    if native_options is None:
+        cons += [q>=-P+cd,q<=P-cu,
+                 energy[1:]==sd*(energy[:-1]-dt/eta*dis+dt*eta*ch),
+                 actual<=P/margin*(energy[:-1]-emin),
+                 -actual<=P/margin*(emax-energy[:-1])]
+    else:
+        # Current command obeys the native lexicographic feasible set even
+        # when reserve headroom conflicts with actual delivery. The subsequent
+        # nominal trajectory retains committed reserve headroom.
+        opts=np.asarray(native_options,float)
+        if opts.ndim!=2 or opts.shape[1]!=2 or not len(opts) or not np.isfinite(opts).all():
+            raise ValueError("Invalid native current transitions")
+        if len(opts)==1:
+            cons += [q[0]==opts[0,0],energy[1]==opts[0,1]]
+        else:
+            select=cp.Variable(len(opts),boolean=True)
+            cons += [cp.sum(select)==1,q[0]==opts[:,0]@select,energy[1]==opts[:,1]@select]
+        if n>1:
+            # Native floor clipping can leave the battery idle at minimum
+            # inventory despite auxiliaries/self-discharge. Clip only at the
+            # floor, only without AC discharge, never create dispatchable energy.
+            floor=cp.Variable(n-1,boolean=True)
+            lost=cp.Variable(n-1,nonneg=True)
+            max_loss=(1-sd)*emin+sd*dt*aux/eta
+            cons += [q[1:]>=-P+cd,q[1:]<=P-cu,
+                     actual[1:]<=P/margin*(energy[1:-1]-emin),
+                     -actual[1:]<=P/margin*(emax-energy[1:-1]),
+                     energy[2:]==sd*(energy[1:-1]-dt/eta*dis[1:]+dt*eta*ch[1:])+lost,
+                     lost<=max_loss*floor,
+                     energy[2:]<=emin+(emax-emin)*(1-floor),
+                     actual[1:]<=P*(1-floor)]
     if reserve_buffer is not None:
         buffer,sustain=reserve_buffer
         cons += [energy[:-1]>=emin+buffer+sustain/eta*cu,
@@ -218,7 +265,8 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
                  remaining,value,position,risk,trade=None,*,backed_trade=False,
                  terminal_penalty=TERMINAL_PENALTY,midnight_value=None,diagnostics=None,
                  current_tracking_interval=None,imbalance_reward=True,downside_weights=None,
-                 minimize_imbalance=False,imbalance_budgets=(),enforce_import_feasibility=False):
+                 minimize_imbalance=False,imbalance_budgets=(),enforce_import_feasibility=False,
+                 native_options=None):
     """One joint SIDC/dispatch lookahead, or RT-only with fixed position.
 
     trade=(start,stop,lower,upper), in local horizon coordinates. SIDC writes
@@ -228,7 +276,7 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
     n=len(pv); P,E=bat.p_pcs_kw,bat.e_max_kwh
     activation=np.zeros(n); activation[0]=activation_now
     q,e,m,deg,cons=physical_path(bat,grid,dt,pv,e0,cu,cd,activation,
-                                enforce_import_feasibility=enforce_import_feasibility)
+                                enforce_import_feasibility=enforce_import_feasibility,native_options=native_options)
     position=np.asarray(position,float)
     if position.shape!=(n,):
         raise ValueError("Position horizon mismatch")
@@ -303,9 +351,12 @@ class PilotAgent(NativeEconomicAgent):
     def __init__(self,env,fs,cache,library,planner,sidc,informed,value,soc,risk,*,
                  backed_trade=False,horizon_steps=H,terminal_penalty=TERMINAL_PENALTY,
                  midnight_value=None,rt_tracking="off",imbalance_reward=True,downside_cache=None,
-                 counterfactual=False,imbalance_tolerance_kwh=.01):
+                 counterfactual=False,imbalance_tolerance_kwh=.01,feasibility_recovery=False):
         if rt_tracking not in ("off","gate","all"):
             raise ValueError("Invalid RT tracking mode")
+        self.feasibility_recovery=bool(feasibility_recovery)
+        if self.feasibility_recovery and rt_tracking!="all":
+            raise ValueError("Native transition recovery requires RT-all guard")
         self.rt_tracking=rt_tracking
         self.imbalance_reward=bool(imbalance_reward)
         self.downside_cache=downside_cache
@@ -341,6 +392,7 @@ class PilotAgent(NativeEconomicAgent):
         self.counterfactual_records=[]
         self.cf_reference_failures=0; self.cf_redistribution_failures=0
         self.cf_solves=0
+        self.feasibility_records=[]; self.dispatch_failures=0; self.sidc_dispatch_recovered=0
 
     def _build_d1_plan(self,obs):
         if self.planner=="original":
@@ -438,6 +490,8 @@ class PilotAgent(NativeEconomicAgent):
                     risk_rows.append(row)
                 self.imbalance_risk_records.extend(risk_rows)
             diagnostics={}
+            native_options=(native_current_options(self.env.battery,self.dt_hours,a,current_interval)
+                            if self.feasibility_recovery else None)
             reference_plan=None
             budgets=[]
             cf_row=None
@@ -451,7 +505,7 @@ class PilotAgent(NativeEconomicAgent):
                         cu,cd,a,L-end,self.value,pos,self.risk,None,
                         terminal_penalty=self.terminal_penalty,midnight_value=self.midnight_value,
                         current_tracking_interval=current_interval,imbalance_reward=False,
-                        diagnostics=ref,minimize_imbalance=True,enforce_import_feasibility=True)
+                        diagnostics=ref,minimize_imbalance=True,enforce_import_feasibility=True,native_options=native_options)
                     ref_abs=self.dt_hours*np.abs(ref["planned_imbalance_kw"])
                     eps=self.imbalance_tolerance_kwh
                     for row,imb in zip(risk_rows,ref["planned_imbalance_kw"]):
@@ -473,7 +527,7 @@ class PilotAgent(NativeEconomicAgent):
                     midnight_value=self.midnight_value,diagnostics=diagnostics,
                     current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
                             downside_weights=downside_weights,imbalance_budgets=budgets,
-                            enforce_import_feasibility=self.counterfactual)
+                            enforce_import_feasibility=self.counterfactual or self.feasibility_recovery,native_options=native_options)
                 self.plan_gate=t
                 if cf_row is not None:
                     abs_imb=self.dt_hours*np.abs(diagnostics["planned_imbalance_kw"])
@@ -493,7 +547,9 @@ class PilotAgent(NativeEconomicAgent):
                 if id_due:
                     action["intraday"]=self._clip_intraday(np.array([y],np.float32))
                     self.id_abs_kwh+=abs(float(action["intraday"][0]))*(target.stop-target.start)*self.dt_hours
-            except (RuntimeError,cp.error.SolverError):
+            except (RuntimeError,cp.error.SolverError) as exc:
+                event=dict(t=t,soc=float(x[0]),id_due=id_due,error=str(exc),no_trade_error="",dispatch_recovered=False)
+                self.feasibility_records.append(event)
                 self.solve_failures+=1; self.id_failures+=int(id_due)
                 self.plan=np.empty(0); self.plan_gate=t
                 if cf_row is not None:
@@ -516,9 +572,17 @@ class PilotAgent(NativeEconomicAgent):
                             cu,cd,a,L-end,self.value,pos,self.risk,None,
                             terminal_penalty=self.terminal_penalty,midnight_value=self.midnight_value,
                             current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
-                            downside_weights=downside_weights)
-                    except (RuntimeError,cp.error.SolverError):
+                            downside_weights=downside_weights,
+                            enforce_import_feasibility=self.feasibility_recovery,
+                            native_options=native_options)
+                    except (RuntimeError,cp.error.SolverError) as retry_exc:
+                        event["no_trade_error"]=str(retry_exc)
                         self.sidc_no_trade_fallback_failures+=1
+                if len(self.plan):
+                    event["dispatch_recovered"]=True
+                    self.sidc_dispatch_recovered+=int(id_due)
+                else:
+                    self.dispatch_failures+=1
         idx=t-self.plan_gate
         if not 0<=idx<len(self.plan):
             # Zero base is explicit fallback, not an unreported alternate optimizer.
@@ -671,3 +735,4 @@ def main():
 
 if __name__=="__main__":
     main()
+
