@@ -51,6 +51,7 @@ class DayAheadMPCConfig:
     # Opt-in research settings; original defaults remain unchanged.
     reserve_buffer_mode: str = "fixed"
     terminal_energy_value_eur_per_kwh: Optional[float] = None
+    feasibility_recovery: bool = False  # Exp15C only; preserve benchmark defaults
 
 
 class DayAheadOptimizedDARBCAgent:
@@ -219,12 +220,32 @@ class DayAheadOptimizedDARBCAgent:
         handles["e_init"].value = e_init
         schedule, cap_up_d1, cap_down_d1 = handles["schedule"], handles["cap_up"], handles["cap_down"]
 
+        self.d1_solver_status = "not_solved"
+        self.d1_solver_retry = 0
         try:
             problem.solve(solver=self.config.solver, warm_start=True, max_iter=self.config.solver_max_iter, verbose=False)
-        except Exception:
-            return None
-
-        if problem.status not in {cp.OPTIMAL, cp.OPTIMAL_INACCURATE} or schedule.value is None:
+            self.d1_solver_status = str(problem.status)
+        except Exception as exc:
+            self.d1_solver_status = type(exc).__name__
+            if not self.config.feasibility_recovery:
+                return None
+        def acceptable():
+            if problem.status not in {cp.OPTIMAL, cp.OPTIMAL_INACCURATE} or schedule.value is None:
+                return False
+            if self.config.feasibility_recovery:
+                return all(np.all(np.isfinite(c.violation())) and np.max(np.asarray(c.violation())) <= 2e-4
+                           for c in problem.constraints)
+            return True
+        if not acceptable() and self.config.feasibility_recovery and self.config.terminal_energy_value_eur_per_kwh is not None:
+            # Linear terminal reward makes this a pure LP. Independent solver retry.
+            self.d1_solver_retry = 1
+            try:
+                problem.solve(solver="HIGHS", verbose=False)
+                self.d1_solver_status = str(problem.status)
+            except Exception as exc:
+                self.d1_solver_status = type(exc).__name__
+                return None
+        if not acceptable():
             return None
 
         out_schedule = np.zeros(int(self.env.episode_len), dtype=np.float32)
@@ -265,7 +286,7 @@ class DayAheadOptimizedDARBCAgent:
         cache_key = (n, consistent, cfg.reserve_buffer_mode, terminal_value,
                      self.reserve_power_cap_kw, self.reserve_soc_buffer_kwh,
                      cfg.reserve_sustain_hours, cfg.terminal_soc_target, cfg.terminal_soc_weight,
-                     cfg.day_ahead_tracking_penalty_eur_mwh, cfg.throughput_penalty_eur_mwh)
+                     cfg.day_ahead_tracking_penalty_eur_mwh, cfg.throughput_penalty_eur_mwh, cfg.feasibility_recovery)
         cache = getattr(self, "_d1_cache", None)
         if cache is not None and cache[0] == cache_key:
             return cache[1], cache[2]
@@ -339,10 +360,15 @@ class DayAheadOptimizedDARBCAgent:
             exp_kw = cp.Variable(n, nonneg=True)
             imp_kw = cp.Variable(n, nonneg=True)
             metered_kw = (1.0 - loss) * exp_kw - (1.0 + loss) * imp_kw
+            # At the lower SOC bound, native Battery.step clips self-discharge.
+            # Approximate this in the continuous D1 LP by applying decay to
+            # usable energy, rather than inaccessible minimum inventory.
+            # Difference away from the floor is <= e_min * (1-sd) per slot.
+            floor_correction = (1-self.self_discharge_factor)*e_min if cfg.feasibility_recovery else 0.
             constraints += [
                 aux_unserved <= aux_kw,
                 dc_dis - dc_ch == p_dis - p_ch + aux_kw - aux_unserved,
-                energy[1:] == self.self_discharge_factor * (energy[:-1] - (dt / eta) * dc_dis + (dt * eta) * dc_ch),
+                energy[1:] == self.self_discharge_factor * (energy[:-1] - (dt / eta) * dc_dis + (dt * eta) * dc_ch) + floor_correction,
                 exp_kw - imp_kw == net_grid_kw,
                 exp_kw <= grid.export_cap_kw,
                 imp_kw <= grid.import_cap_kw,
@@ -874,3 +900,4 @@ class DayAheadOptimizedDAIDMPCAgent(DayAheadOptimizedDAMPCIntradayRealTimeAgent)
 
     def _realtime_dispatch_kw(self, obs: dict[str, np.ndarray]) -> float:
         return self._rbc_realtime_dispatch_kw(obs)
+
