@@ -266,7 +266,7 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
                  terminal_penalty=TERMINAL_PENALTY,midnight_value=None,diagnostics=None,
                  current_tracking_interval=None,imbalance_reward=True,downside_weights=None,
                  minimize_imbalance=False,imbalance_budgets=(),enforce_import_feasibility=False,
-                 native_options=None):
+                 native_options=None,cycling_penalty_eur_mwh=0.):
     """One joint SIDC/dispatch lookahead, or RT-only with fixed position.
 
     trade=(start,stop,lower,upper), in local horizon coordinates. SIDC writes
@@ -316,7 +316,14 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
         cons += [dt*cp.norm1(residual[start:stop])<=bound]
     penalty=(risk*cp.norm1(residual) if downside_weights is None else
              cp.sum(cp.multiply(w[:,0],cp.pos(residual))+cp.multiply(w[:,1],cp.pos(-residual))))
+    if not np.isfinite(cycling_penalty_eur_mwh) or cycling_penalty_eur_mwh<0:
+        raise ValueError("Invalid additional cycling penalty")
+    # Controller regularization only. Native settlement and the battery's
+    # actual degradation coefficient must not be modified by this term.
+    planned_throughput=dt*cp.norm1(q+activation)
     obj=dt/1000.*((price@m if imbalance_reward else 0.)-penalty)+cash-deg
+    if cycling_penalty_eur_mwh:
+        obj-=cycling_penalty_eur_mwh/1000.*planned_throughput
     emin,emax=bat.soc_min*E,bat.soc_max*E
     eta=float(np.clip(bat.eta_nom,.85,.995)); aux=bat.aux_kw
     sd=1-bat.self_discharge_per_day*dt/24
@@ -339,6 +346,8 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
     objective=solve_checked(obj,cons)
     if diagnostics is not None:
         diagnostics["objective"]=objective
+        diagnostics["planned_ac_throughput_kwh"]=float(planned_throughput.value)
+        diagnostics["planned_cycling_penalty_eur"]=float(cycling_penalty_eur_mwh/1000.*planned_throughput.value)
         diagnostics["terminal_energy_kwh"]=float(e.value[-1])
         diagnostics["planned_imbalance_kw"]=np.asarray(m.value)-activation-(np.asarray(newpos.value) if trade is not None else position)
     if diagnostics is not None and trade is not None:
@@ -351,9 +360,15 @@ class PilotAgent(NativeEconomicAgent):
     def __init__(self,env,fs,cache,library,planner,sidc,informed,value,soc,risk,*,
                  backed_trade=False,horizon_steps=H,terminal_penalty=TERMINAL_PENALTY,
                  midnight_value=None,rt_tracking="off",imbalance_reward=True,downside_cache=None,
-                 counterfactual=False,imbalance_tolerance_kwh=.01,feasibility_recovery=False):
+                 counterfactual=False,imbalance_tolerance_kwh=.01,feasibility_recovery=False,
+                 cycling_penalty_eur_mwh=0.):
         if rt_tracking not in ("off","gate","all"):
             raise ValueError("Invalid RT tracking mode")
+        self.cycling_penalty_eur_mwh=float(cycling_penalty_eur_mwh)
+        if not np.isfinite(self.cycling_penalty_eur_mwh) or self.cycling_penalty_eur_mwh<0:
+            raise ValueError("Invalid additional cycling penalty")
+        if self.cycling_penalty_eur_mwh and planner!="original":
+            raise ValueError("Additional cycling penalty currently supported with original D1 planner only")
         self.feasibility_recovery=bool(feasibility_recovery)
         if self.feasibility_recovery and rt_tracking!="all":
             raise ValueError("Native transition recovery requires RT-all guard")
@@ -377,6 +392,9 @@ class PilotAgent(NativeEconomicAgent):
         self.terminal_penalty=terminal_penalty
         self.midnight_value=midnight_value
         super().__init__(env,fs,cache,"D",informed,value,soc)
+        # Match the in-day regularizer in the original D1 planning objective.
+        # The runner separately adds the native degradation coefficient to D1.
+        self.config.throughput_penalty_eur_mwh+=self.cycling_penalty_eur_mwh
 
     def reset(self):
         super().reset()
@@ -527,7 +545,8 @@ class PilotAgent(NativeEconomicAgent):
                     midnight_value=self.midnight_value,diagnostics=diagnostics,
                     current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
                             downside_weights=downside_weights,imbalance_budgets=budgets,
-                            enforce_import_feasibility=self.counterfactual or self.feasibility_recovery,native_options=native_options)
+                            enforce_import_feasibility=self.counterfactual or self.feasibility_recovery,native_options=native_options,
+                            cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh)
                 self.plan_gate=t
                 if cf_row is not None:
                     abs_imb=self.dt_hours*np.abs(diagnostics["planned_imbalance_kw"])
@@ -574,7 +593,7 @@ class PilotAgent(NativeEconomicAgent):
                             current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
                             downside_weights=downside_weights,
                             enforce_import_feasibility=self.feasibility_recovery,
-                            native_options=native_options)
+                            native_options=native_options,cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh)
                     except (RuntimeError,cp.error.SolverError) as retry_exc:
                         event["no_trade_error"]=str(retry_exc)
                         self.sidc_no_trade_fallback_failures+=1
