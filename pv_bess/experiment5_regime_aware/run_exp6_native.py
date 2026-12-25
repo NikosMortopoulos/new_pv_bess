@@ -22,7 +22,7 @@ from features_stage2 import VintageFeatureSpace
 from run_stage3_skill import eligible_days
 from run_mpc_horizons import fit_lookahead_regime,signal,FORECAST_STEPS
 from run_approach_a import FROZEN_WEIGHT,paired_block_ci
-from run_native_mpc import NativeEconomicAgent,meter_constraints,observed_activation_kw,TERMINAL_PENALTY
+from run_native_mpc import NativeEconomicAgent,meter_constraints,observed_activation_kw,TERMINAL_PENALTY,terminal_pwl
 from rt_tracking import meter_kw, reserve_feasible_interval, minimum_imbalance_interval
 
 ROOT=Path(__file__).resolve().parent.parent
@@ -266,7 +266,7 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
                  terminal_penalty=TERMINAL_PENALTY,midnight_value=None,diagnostics=None,
                  current_tracking_interval=None,imbalance_reward=True,downside_weights=None,
                  minimize_imbalance=False,imbalance_budgets=(),enforce_import_feasibility=False,
-                 native_options=None,cycling_penalty_eur_mwh=0.):
+                 native_options=None,cycling_penalty_eur_mwh=0.,terminal_curve=None):
     """One joint SIDC/dispatch lookahead, or RT-only with fixed position.
 
     trade=(start,stop,lower,upper), in local horizon coordinates. SIDC writes
@@ -335,7 +335,10 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
         slack=cp.Variable(2,nonneg=True)
         cons += [e[-1]+slack[0]>=lower,e[-1]-slack[1]<=upper]
         obj-=terminal_penalty*cp.sum(slack)
-    if remaining:
+    if terminal_curve is not None:
+        continuation, cc = terminal_pwl(e[-1], *terminal_curve)
+        obj += continuation; cons += cc
+    elif remaining:
         obj+=value*e[-1]
     elif midnight_value is not None:
         obj+=midnight_value*e[-1]
@@ -434,6 +437,10 @@ class PilotAgent(NativeEconomicAgent):
         self.plan_stats={k:float(v) for k,v in plan.items() if k.startswith("mean_") or k=="predicted_objective"}
         return plan
 
+    def _terminal_curve_for_gate(self, obs, end):
+        """Optional terminal continuation graph; default preserves old controller."""
+        return None
+
     def act(self,obs):
         mask=np.asarray(obs["action_mask"]); action=self._blank_action()
         if mask[0]>.5:
@@ -508,6 +515,7 @@ class PilotAgent(NativeEconomicAgent):
                     risk_rows.append(row)
                 self.imbalance_risk_records.extend(risk_rows)
             diagnostics={}
+            terminal_curve = self._terminal_curve_for_gate(obs, end)
             native_options=(native_current_options(self.env.battery,self.dt_hours,a,current_interval)
                             if self.feasibility_recovery else None)
             reference_plan=None
@@ -546,7 +554,7 @@ class PilotAgent(NativeEconomicAgent):
                     current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
                             downside_weights=downside_weights,imbalance_budgets=budgets,
                             enforce_import_feasibility=self.counterfactual or self.feasibility_recovery,native_options=native_options,
-                            cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh)
+                            cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh,terminal_curve=terminal_curve)
                 self.plan_gate=t
                 if cf_row is not None:
                     abs_imb=self.dt_hours*np.abs(diagnostics["planned_imbalance_kw"])
@@ -593,7 +601,7 @@ class PilotAgent(NativeEconomicAgent):
                             current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
                             downside_weights=downside_weights,
                             enforce_import_feasibility=self.feasibility_recovery,
-                            native_options=native_options,cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh)
+                            native_options=native_options,cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh,terminal_curve=terminal_curve)
                     except (RuntimeError,cp.error.SolverError) as retry_exc:
                         event["no_trade_error"]=str(retry_exc)
                         self.sidc_no_trade_fallback_failures+=1
