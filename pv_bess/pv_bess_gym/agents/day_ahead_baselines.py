@@ -223,7 +223,10 @@ class DayAheadOptimizedDARBCAgent:
         self.d1_solver_status = "not_solved"
         self.d1_solver_retry = 0
         try:
-            problem.solve(solver=self.config.solver, warm_start=True, max_iter=self.config.solver_max_iter, verbose=False)
+            if getattr(self, "_d1_terminal_curve", None) is not None:
+                problem.solve(solver="HIGHS", verbose=False)
+            else:
+                problem.solve(solver=self.config.solver, warm_start=True, max_iter=self.config.solver_max_iter, verbose=False)
             self.d1_solver_status = str(problem.status)
         except Exception as exc:
             self.d1_solver_status = type(exc).__name__
@@ -261,6 +264,7 @@ class DayAheadOptimizedDARBCAgent:
             # |metered - schedule|; used by the R4 consistency test, not by the agents.
             "battery_kw": np.asarray(handles["p_dis"].value - handles["p_ch"].value, dtype=float),
             "planned_imbalance_abs_kw": np.asarray(handles["imbalance_abs"].value, dtype=float),
+            "terminal_energy_kwh": float(handles["energy"].value[-1]),
         }
 
     @property
@@ -283,7 +287,9 @@ class DayAheadOptimizedDARBCAgent:
         terminal_value = cfg.terminal_energy_value_eur_per_kwh
         if terminal_value is not None and not np.isfinite(terminal_value):
             raise ValueError("Invalid D1 terminal energy value")
-        cache_key = (n, consistent, cfg.reserve_buffer_mode, terminal_value,
+        curve = getattr(self, "_d1_terminal_curve", None)
+        curve_key = None if curve is None else tuple(tuple(map(float, a)) for a in curve)
+        cache_key = (n, consistent, cfg.reserve_buffer_mode, terminal_value, curve_key,
                      self.reserve_power_cap_kw, self.reserve_soc_buffer_kwh,
                      cfg.reserve_sustain_hours, cfg.terminal_soc_target, cfg.terminal_soc_weight,
                      cfg.day_ahead_tracking_penalty_eur_mwh, cfg.throughput_penalty_eur_mwh, cfg.feasibility_recovery)
@@ -391,11 +397,25 @@ class DayAheadOptimizedDARBCAgent:
         terminal_penalty = cfg.terminal_soc_weight * cp.square((energy[-1] - target_energy) / bat.e_max_kwh)
         terminal_term = (-terminal_penalty if terminal_value is None else
                          terminal_value * (energy[-1] - target_energy))
+        if curve is not None:
+            # Exact adjacent-knot graph; nonconcavity is preserved by binaries.
+            knots, values = (np.asarray(a, float) for a in curve)
+            if (knots.ndim != 1 or len(knots) < 2 or values.shape != knots.shape
+                    or not np.isfinite(knots).all() or not np.isfinite(values).all()
+                    or np.any(np.diff(knots) <= 0)):
+                raise ValueError("Invalid D1 terminal curve")
+            w = cp.Variable(len(knots), nonneg=True)
+            z = cp.Variable(len(knots)-1, boolean=True)
+            constraints += [cp.sum(w)==1, cp.sum(z)==1, energy[-1]==knots@w,
+                            w[0]<=z[0], w[-1]<=z[-1]]
+            if len(knots)>2:
+                constraints += [w[1:-1]<=z[:-1]+z[1:]]
+            terminal_term = values@w
         problem = cp.Problem(cp.Maximize(revenue - penalty + terminal_term - aux_unserved_cost), constraints)
         handles = {
             "pv": pv, "dam": dam, "up_sum": up_sum, "down_sum": down_sum, "e_init": e_init,
             "schedule": schedule, "cap_up": cap_up_d1, "cap_down": cap_down_d1,
-            "p_dis": p_dis, "p_ch": p_ch, "imbalance_abs": imbalance_abs,
+            "p_dis": p_dis, "p_ch": p_ch, "imbalance_abs": imbalance_abs, "energy": energy,
         }
         self._d1_cache = (cache_key, problem, handles)
         return problem, handles
