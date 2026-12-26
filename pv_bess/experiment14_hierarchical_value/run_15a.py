@@ -114,8 +114,11 @@ def fit_ridge_curve(X,Y,alpha):
     X=np.where(np.isfinite(X),X,median)
     mean=X.mean(axis=0); scale=X.std(axis=0); scale[scale<1e-10]=1.
     Z=(X-mean)/scale; intercept=Y.mean(axis=0)
-    # Dual ridge: cheaper for few independent dates and many features.
-    coef=Z.T@np.linalg.solve(Z@Z.T+alpha*np.eye(len(Z)),Y-intercept)
+    # Choose the smaller equivalent ridge system for dense seasonal labels.
+    if Z.shape[0]<=Z.shape[1]:
+        coef=Z.T@np.linalg.solve(Z@Z.T+alpha*np.eye(len(Z)),Y-intercept)
+    else:
+        coef=np.linalg.solve(Z.T@Z+alpha*np.eye(Z.shape[1]),Z.T@(Y-intercept))
     return dict(median=median.tolist(),mean=mean.tolist(),scale=scale.tolist(),
                 intercept=intercept.tolist(),coef=coef.tolist(),alpha=float(alpha))
 
