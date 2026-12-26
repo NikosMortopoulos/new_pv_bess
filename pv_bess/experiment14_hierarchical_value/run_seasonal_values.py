@@ -1,0 +1,333 @@
+"""Resumable seasonal collection: 8 fitting months, 4 untouched seasonal months.
+
+This is a new offline seasonal-generalization protocol, not the original
+chronological journal test. Every teacher forecast is still point-in-time.
+"""
+from __future__ import annotations
+import argparse
+import datetime as dt
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import numpy as np
+import pandas as pd
+
+from run_15a import (ROOT, context_row, native_rollout, d1_context, d1_example,
+                     intraday_branch, fit_and_evaluate, fit_extra, file_hash)
+from pv_bess_gym.benchmark.tasks import load_protocol, make_task_env
+from features_stage2 import VintageFeatureSpace
+from run_stage3_skill import eligible_days
+from run_mpc_horizons import fit_lookahead_regime
+from run_exp8_joint import cache_day, FORECAST_STEPS
+from run_exp6_native import PilotAgent
+from imbalance_downside import fit_training_spreads, downside_statistics, directional_penalties
+
+TRAIN_MONTHS=(1,2,3,4,6,7,9,10)
+HOLDOUT_MONTHS=(5,8,11,12)
+VARIANTS=(("reserve10",.10,None),("reserve20",.20,None),("reserve30",.30,None),
+          ("reserve40",.40,None),("terminal030",None,.03),("terminal070",None,.07),
+          ("terminal150",None,.15),("terminal220",None,.22),("combined",.25,.15))
+
+def read(p): return json.loads(p.read_text(encoding="utf-8"))
+def write(p,x):
+    p.parent.mkdir(parents=True,exist_ok=True)
+    t=p.with_suffix(p.suffix+".tmp")
+    t.write_text(json.dumps(x,indent=2,default=lambda y:y.item() if isinstance(y,np.generic) else str(y)),encoding="utf-8")
+    t.replace(p)
+
+def windows(env,fs,train_count=0,val_count=0,smoke=False):
+    """Disjoint two-day windows, never cross month boundaries or raw gaps."""
+    pool={}
+    excluded=[]
+    for d in range(env.num_days):
+        date=dt.date.fromisoformat(str(env.day_date(d)))
+        if date.year!=2025: continue
+        s=int(env.day_start_index(d))
+        x,_=fs.block_features(s,0,fs.L)
+        if not np.isfinite(x[:,fs.feat_names.index("dam_t")]).all():
+            excluded.append(dict(date=date.isoformat(),reason="DAM not visible at gate zero"))
+            continue
+        pool[date]=d
+    all_rows=[]
+    for month in range(1,13):
+        dates=sorted(date for date in pool if date.month==month)
+        group=[]; used=set()
+        for d in dates:
+            nxt=d+dt.timedelta(days=1)
+            if d in used or nxt in used or nxt.month!=month or nxt not in pool:continue
+            i,j=pool[d],pool[nxt]
+            if env.day_start_index(j)-env.day_start_index(i)!=env.episode_len:continue
+            group.append(dict(origin=d.isoformat(),month=month,days=[i,j]))
+            used.update((d,nxt))
+        if not group:raise RuntimeError(f"No consecutive complete windows: month {month}")
+        if month in TRAIN_MONTHS:
+            if len(group)<2:raise RuntimeError(f"No independent development window in {month}")
+            # Last disjoint window in each training month is for early stopping.
+            dev=group[-1];dev["split"]="development";group=group[:-1]
+            n=len(group) if train_count==0 else min(train_count,len(group))
+            for i in np.linspace(0,len(group)-1,n,dtype=int):
+                all_rows.append(dict(group[i],split="train"))
+            all_rows.append(dev)
+        else:
+            n=len(group) if val_count==0 else min(val_count,len(group))
+            for i in np.linspace(0,len(group)-1,n,dtype=int):
+                all_rows.append(dict(group[i],split="validation"))
+    if smoke:
+        # Pipeline check, including the cold-start month and a mature teacher.
+        choices=[(1,"train"),(3,"train"),(1,"development"),(5,"validation")]
+        all_rows=[next(r for r in all_rows if (r["month"],r["split"])==x) for x in choices]
+    return all_rows,excluded
+
+def seasonal_bank(env,fs,manifest,month):
+    """Forecaster sees only earlier eligible dates in training months; no heldout labels."""
+    origins=[r for r in manifest["origins"] if r["month"]==month]
+    if not origins: raise ValueError(f"No origins in {month}")
+    days=sorted({d for r in origins for d in r["days"]})
+    dev={d for r in manifest["origins"] if r["split"]=="development" for d in r["days"]}
+    pool=[d for d in range(env.num_days)
+          if dt.date.fromisoformat(str(env.day_date(d))).year==2025
+          and dt.date.fromisoformat(str(env.day_date(d))).month in TRAIN_MONTHS
+          and dt.date.fromisoformat(str(env.day_date(d))).month != month and d not in dev]
+    # Exclude entire delivery-month block; earlier train dates from previous months are eligible.
+    cutoff=fs.decision_time(env.day_start_index(days[0]),0)
+    available=eligible_days(fs,pool,env.day_start_index,cutoff,120)
+    cal=available[-14:]
+    train=eligible_days(fs,available[:-14],env.day_start_index,
+                        fs.decision_time(env.day_start_index(cal[0]),0),14*1440) if cal else []
+    common=manifest["seed_terminal_eur_kwh"]; traces={};risk=None
+    meta=dict(train_dates=[str(env.day_date(d)) for d in train],
+              calibration_dates=[str(env.day_date(d)) for d in cal],first_gate_cutoff=str(cutoff),
+              fit_mode="cold_start_fixed_risk",reason="insufficient embargoed history")
+    clf=None
+    if len(train)>=7 and len(cal)>=7:
+        try:
+            clf,delta=fit_lookahead_regime(fs,train,cal,env.day_start_index)
+        except ValueError as exc:
+            # E.g. missing category support. Record explicitly; no future data.
+            meta["reason"]=str(exc)
+    if clf is None:
+        value=common;caches={}
+        for d in days:
+            s=env.day_start_index(d);caches[d]={}
+            for t in range(0,fs.L,2):
+                X,_=fs.block_features(s,t,fs.L)
+                dam=X[:,fs.feat_names.index("dam_t")]
+                if not np.isfinite(dam).all():raise RuntimeError("Cold-start DAM not published")
+                caches[d][(s,t)]=(dam,np.zeros(min(len(dam),FORECAST_STEPS)))
+    else:
+        meta.update(fit_mode="causal_regime",reason="",regime_spreads_eur_mwh=delta.tolist())
+        caches={d:cache_day(fs,clf,delta,env,d,regime_trace=traces) for d in days}
+        samples=fit_training_spreads(fs,train,env.day_start_index)
+        risk={}
+        for cache in caches.values():
+            for key,(dam,_) in cache.items():
+                probs=traces[key];stats=downside_statistics(dam[:len(probs)],probs,samples)
+                risk[key]=(stats,directional_penalties(stats,25.,25.,1.))
+        ix=np.concatenate([np.arange(env.day_start_index(d),env.day_start_index(d)+fs.L) for d in train])
+        bat,grid=env.plant.battery,env.plant.grid
+        value=float(np.nanmedian(fs.dam[ix])*bat.eta_nom*(1-grid.loss_frac)/1000)
+    meta["terminal_value_eur_kwh"]=value
+    saved=manifest.get("fit",{}).get(str(month))
+    if saved is not None:
+        for k in ("fit_mode","train_dates","calibration_dates","first_gate_cutoff"):
+            if saved[k]!=meta[k]:raise RuntimeError(f"Causal fit changed for month {month}: {k}")
+        if not np.isclose(saved["terminal_value_eur_kwh"],value,atol=1e-10):raise RuntimeError("Terminal baseline mismatch")
+        if "regime_spreads_eur_mwh" in saved:
+            np.testing.assert_allclose(saved["regime_spreads_eur_mwh"],meta["regime_spreads_eur_mwh"],atol=1e-5)
+    return origins,value,caches,risk,meta
+
+def cached_rollout(env,days,seed,soc,agent_for,folder):
+    marker=folder/"result.json"
+    if marker.is_file():return read(marker)
+    # This folder is solely a generated job. Incomplete native trace is replayed.
+    if folder.exists():shutil.rmtree(folder)
+    folder.mkdir(parents=True)
+    result=native_rollout(env,days,seed,soc,agent_for,folder)
+    write(marker,result);return result
+
+def collect(env,fs,r,seed,agent_for,args,m):
+    dest=args.out/"jobs"/r["origin"]/f"seed{seed}"
+    dest.mkdir(parents=True,exist_ok=True)
+    marker=dest/"inventory.json"
+    socs=m["soc_grid"];horizon=m["horizon_days"]
+    common=m["seed_terminal_eur_kwh"];cap=env.plant.battery.e_max_kwh
+    if not marker.exists():
+        rows=[]
+        for soc in socs:
+            result=cached_rollout(env,r["days"],seed,soc,agent_for,dest/f"inventory_soc{soc:g}")
+            total=result["native_cash_eur"]+common*cap*result["native_final_soc"]
+            rows.append(dict(origin=r["origin"],split=r["split"],teacher=m["teacher"],horizon_days=horizon,
+                activation_seed=seed,initial_soc=soc,initial_energy_kwh=soc*cap,total_value_eur=total,**result))
+        ref=next(x["total_value_eur"] for x in rows if np.isclose(x["initial_soc"],.5))
+        for row in rows:row["relative_value_eur"]=row["total_value_eur"]-ref
+        write(marker,rows)
+    if args.stage=="inventory":return
+    done=dest/"all_values.json"
+    if done.exists():return
+    extra={"d1":[],"intraday":[],"intraday_context":[]}
+    variants=VARIANTS if not args.smoke else VARIANTS[:1]
+    day_slots=m["intraday_slots"];intraday_socs=m["intraday_soc_grid"]
+    for i,day in enumerate(r["days"]):
+        date=str(env.day_date(day));daydir=dest/f"day{i+1}"
+        daydir.mkdir(exist_ok=True)
+        # Second delivery day's counterfactual branches start at a separately
+        # replayed .5 SOC reference. V1 alone carries actual SOC across both days.
+        if i==0: baseline_dir=dest/"inventory_soc0.5"
+        else:
+            baseline_dir=daydir/"reference"
+            cached_rollout(env,[day],seed,.5,agent_for,baseline_dir)
+        ctx=d1_context(env,agent_for,day,seed)
+        refs=[(soc,dest/f"inventory_soc{soc:g}") for soc in socs] if i==0 else [(.5,baseline_dir)]
+        for soc,folder in refs:
+            row=d1_example(folder,date,r["split"],seed,soc,"reference",ctx)
+            if row is not None:extra["d1"].append(row)
+        for tag,frac,terminal in variants:
+            def variant_agent(d,incoming,frac=frac,terminal=terminal):
+                a=agent_for(d,incoming)
+                if frac is not None:
+                    a.config.reserve_max_fraction=frac
+                    a.reserve_power_cap_kw=frac*a.battery_cfg.p_pcs_kw
+                if terminal is not None:a.config.terminal_energy_value_eur_per_kwh=terminal
+                return a
+            folder=daydir/tag
+            cached_rollout(env,[day],seed,.5,variant_agent,folder)
+            row=d1_example(folder,date,r["split"],seed,.5,tag,ctx)
+            if row is not None:extra["d1"].append(row)
+        baseline=pd.read_csv(baseline_dir/"native_steps_1.csv")
+        for t in day_slots:
+            group=[];features=None
+            for soc in intraday_socs:
+                path=daydir/"branches"/f"t{t}_soc{soc:g}.json"
+                if path.exists():job=read(path)
+                else:
+                    branch,z=intraday_branch(env,fs,agent_for,day,seed,t,soc,baseline,common)
+                    job=dict(branch=branch,context=z);write(path,job)
+                branch,z=job["branch"],job["context"]
+                if features is None:features=z
+                elif not np.allclose(list(features.values()),list(z.values()),equal_nan=True,atol=1e-5):
+                    raise RuntimeError("Counterfactual branch contexts differ")
+                group.append(dict(origin=date,split=r["split"],activation_seed=seed,branch_slot=t,**branch))
+            ref=next(x["suffix_value_eur"] for x in group if np.isclose(x["initial_soc"],.5))
+            for row in group:row["relative_value_eur"]=row["suffix_value_eur"]-ref
+            extra["intraday"].extend(group)
+            extra["intraday_context"].append(dict(origin=date,split=r["split"],activation_seed=seed,branch_slot=t,**features))
+        print(f"  {date} seed={seed}: D1 candidates + {len(day_slots)} V3 gates complete",flush=True)
+    write(done,extra)
+
+def assemble(args,fs,env,m,finish):
+    rows=[];ctxs=[];extra={"d1":[],"intraday":[],"intraday_context":[]}
+    complete=True
+    for r in m["origins"]:
+        has_inventory=False
+        for seed in m["seeds"]:
+            job=args.out/"jobs"/r["origin"]/f"seed{seed}"
+            if not (job/"inventory.json").exists():complete=False;continue
+            rows.extend(read(job/"inventory.json"));has_inventory=True
+            if not (job/"all_values.json").exists():complete=False;continue
+            for k,v in read(job/"all_values.json").items():extra[k].extend(v)
+        if has_inventory:
+            for kind in ("midnight_t70","early48h"):ctxs.append(context_row(fs,env,r["days"][0],kind))
+    for f,data in [("labels",rows),("contexts",ctxs),*((k+"_labels",v) for k,v in extra.items())]:
+        if data:pd.DataFrame(data).to_csv(args.out/(f+".csv"),index=False)
+    m["complete"]=False;m["points"]=len(rows);m["extra_counts"]={k:len(v) for k,v in extra.items()}
+    write(args.out/"manifest.json",m)
+    if not complete or not finish:return
+    # Fit original ridge baselines on training windows only, report heldout months
+    # separately from internal development. Preserve ALL labels for Exp17 MLP.
+    filtered=lambda data:[r for r in data if r.get("split")!="development"]
+    args.ridge_alpha=20.;args.teacher=m["teacher"];args.intraday_soc_grid=m["intraday_soc_grid"]
+    args.seed_terminal_eur_kwh=m["seed_terminal_eur_kwh"]
+    capacity=env.plant.battery.e_max_kwh
+    fit_and_evaluate(pd.DataFrame(filtered(rows)),pd.DataFrame(ctxs),m["soc_grid"],capacity,
+                     args.ridge_alpha,args.seed_terminal_eur_kwh,args.out)
+    fit_extra({k:filtered(v) for k,v in extra.items()},args,capacity)
+    settings={k:m[k] for k in ("teacher","degradation_eur_mwh","cycling_penalty_eur_mwh",
+              "in_day_total_throughput_penalty_eur_mwh","feasibility_recovery","seed_terminal_eur_kwh")}
+    for name in ("models.json","intraday_model.json","intraday_time_mean.json","d1_model.json"):
+        path=args.out/name
+        model=read(path)
+        if name=="models.json":
+            for entry in model.values():entry["teacher_settings"]=settings
+        else:model["teacher_settings"]=settings
+        if name=="intraday_model.json":model["branch_slots"]=m["intraday_slots"]
+        write(path,model)
+    m["complete"]=True;write(args.out/"manifest.json",m)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--xlsx",type=Path,default=ROOT/"data/manakidis/System_Imbalance_Forecasting_Sensitivity_Analysis_Data_2025.xlsx")
+    p.add_argument("--seeds",type=int,default=3)
+    p.add_argument("--train-per-month",type=int,default=0,help="0=all disjoint windows")
+    p.add_argument("--val-per-month",type=int,default=0)
+    p.add_argument("--branch-slots",nargs="+",type=int,default=list(range(4,96,8)))
+    p.add_argument("--stage",choices=["inventory","all"],default="all")
+    p.add_argument("--max-jobs",type=int,default=0,help="Stop after N newly completed origin-seed jobs, then --resume")
+    p.add_argument("--smoke",action="store_true")
+    p.add_argument("--resume",action="store_true")
+    p.add_argument("--plan-only",action="store_true",help="Print eligible date and job counts without simulating")
+    args=p.parse_args()
+    if args.smoke:
+        args.seeds=1;args.branch_slots=[48];args.train_per_month=args.val_per_month=1
+    if args.seeds<1 or min(args.train_per_month,args.val_per_month,args.max_jobs)<0 or not args.branch_slots or len(set(args.branch_slots))!=len(args.branch_slots) or not all(0<t<96 and t%2==0 for t in args.branch_slots):
+        p.error("Invalid seeds, counts or branch slots")
+    proto_path=ROOT/"configs/journal.yaml";proto=load_protocol(proto_path)
+    seeds=proto["episode"]["activation_seeds"][:args.seeds]
+    if len(seeds)!=args.seeds:p.error("Too many seeds")
+    env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=20.)
+    fs=VintageFeatureSpace(env,96,args.xlsx)
+    origins,excluded=windows(env,fs,args.train_per_month,args.val_per_month,args.smoke)
+    print(pd.DataFrame(origins).groupby(["month","split"]).size().to_string(),flush=True)
+    if args.plan_only:
+        n=len(origins)*len(seeds); variants=1 if args.smoke else len(VARIANTS)
+        print(f"Origin-seed jobs={n}; V1 rollouts={n*(3 if args.smoke else 7)}; extra D1 episodes={n*(2*variants+1)}; V3 replay episodes={n*2*len(args.branch_slots)*(3 if args.smoke else 5)}")
+        return
+    try:commit=subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip()
+    except (OSError,subprocess.CalledProcessError):commit=None
+    m=dict(complete=False,commit=commit,seasonal_protocol=True,teacher="causal-joint-downside-risk",
+        train_months=list(TRAIN_MONTHS),holdout_months=list(HOLDOUT_MONTHS),origins=origins,excluded=excluded,
+        seeds=seeds,soc_grid=[.05,.5,.95] if args.smoke else [.05,.2,.35,.5,.65,.8,.95],
+        intraday_soc_grid=[.05,.5,.95] if args.smoke else [.05,.275,.5,.725,.95],
+        intraday_slots=sorted(args.branch_slots),horizon_days=2,all_values=True,dense_origins=True,
+        seed_terminal_eur_kwh=.10626,degradation_eur_mwh=20.,cycling_penalty_eur_mwh=40.,
+        in_day_total_throughput_penalty_eur_mwh=60.,feasibility_recovery=True,smoke=args.smoke,
+        protocol_sha256=file_hash(proto_path),workbook_sha256=file_hash(args.xlsx),
+        fit={},teacher_policy="fixed seed teacher, cold start fixed downside risk; no learned continuation deployed",
+        label="native realized cash over consecutive days plus common terminal salvage, relative to initial .5 SOC")
+    manifest_path=args.out/"manifest.json"
+    if args.resume:
+        old=read(manifest_path)
+        for k,v in m.items():
+            if k not in ("fit","complete","commit") and old.get(k)!=v:
+                raise RuntimeError(f"Resume configuration mismatch: {k}")
+        m=old
+        if m["complete"]:print("Already complete");return
+    else:
+        args.out.mkdir(parents=True,exist_ok=False);write(manifest_path,m)
+    n=0
+    try:
+        for month in sorted({r["month"] for r in origins}):
+            selected=[r for r in origins if r["month"]==month]
+            pending=[(r,seed) for r in selected for seed in seeds if not
+                     (args.out/"jobs"/r["origin"]/f"seed{seed}"/
+                     ("inventory.json" if args.stage=="inventory" else "all_values.json")).exists()]
+            if not pending:continue
+            _,value,caches,risk,meta=seasonal_bank(env,fs,m,month)
+            m["fit"][str(month)]=meta;write(manifest_path,m)
+            print(f"Month {month}: {meta['fit_mode']} ({len(meta['train_dates'])} forecast train days)",flush=True)
+            def agent_for(day,incoming):
+                a=PilotAgent(env,fs,caches[day],[],"original",True,True,value,.5,25.,
+                    backed_trade=True,rt_tracking="all",imbalance_reward=False,downside_cache=risk,
+                    midnight_value=m["seed_terminal_eur_kwh"],feasibility_recovery=True,cycling_penalty_eur_mwh=40.)
+                a.config.reserve_buffer_mode="proportional";a.config.feasibility_recovery=True
+                a.config.terminal_energy_value_eur_per_kwh=m["seed_terminal_eur_kwh"]
+                a.config.throughput_penalty_eur_mwh+=20.
+                return a
+            for r,seed in pending:
+                collect(env,fs,r,seed,agent_for,args,m)
+                n+=1;print(f"{r['split']} {r['origin']} seed={seed} {args.stage} complete",flush=True)
+                if args.max_jobs and n>=args.max_jobs:return
+    finally:
+        assemble(args,fs,env,m,args.stage=="all" and not args.max_jobs)
+if __name__=="__main__":main()
