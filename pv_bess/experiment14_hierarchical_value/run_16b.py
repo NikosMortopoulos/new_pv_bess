@@ -27,7 +27,14 @@ def main():
     p.add_argument("--slope-step",type=float,default=.03,help="EUR/kWh correction to low/high SOC slope groups")
     p.add_argument("--reg",type=float,default=2.)
     p.add_argument("--smoke",action="store_true")
+    p.add_argument("--fast",action="store_true",help="Screen 5 fixed PWL gain configurations on 3 development origins, no slope search")
+    p.add_argument("--confirm-per-month",type=int,default=None,help="Limit confirmation origins per month; default 2 in fast mode, all otherwise")
     args=p.parse_args()
+    if args.fast and args.smoke: p.error("Choose --fast or --smoke")
+    if args.confirm_per_month is not None and args.confirm_per_month<1: p.error("Invalid confirmation count")
+    if args.fast:
+        args.train_per_month=1
+        if args.confirm_per_month is None: args.confirm_per_month=2
     if args.train_per_month<1 or args.seeds<1 or not np.isfinite([args.slope_step,args.reg]).all() or args.slope_step<=0 or args.reg<0:
         p.error("Invalid experiment parameters")
     models,m=load_models(args.models)
@@ -42,10 +49,10 @@ def main():
     env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=m["degradation_eur_mwh"])
     fs=VintageFeatureSpace(env,96,args.xlsx)
     cap=env.plant.battery.e_max_kwh; common=m["seed_terminal_eur_kwh"]
-    train_months=[3] if args.smoke else [3,4,5,6,7]
+    train_months=[3] if args.smoke else ([3,5,7] if args.fast else [3,4,5,6,7])
     confirmation=[8] if args.smoke else [8,9]
     args.out.mkdir(parents=True,exist_ok=False)
-    meta=dict(complete=False,source=m["commit"],smoke=args.smoke,train_months=train_months,
+    meta=dict(complete=False,source=m["commit"],smoke=args.smoke,fast=args.fast,confirm_per_month=args.confirm_per_month,train_months=train_months,
               confirmation_months=confirmation,seeds=seeds,train_per_month=args.train_per_month,
               slope_step=args.slope_step,regularization=args.reg,common_salvage=common,
               source_models={n:file_hash(args.models/n) for n in ("models.json","intraday_model.json","d1_model.json","manifest.json")})
@@ -69,6 +76,8 @@ def main():
             if args.smoke: origins=origins[:1]
             elif split=="train":
                 origins=[origins[i] for i in np.linspace(0,len(origins)-1,min(args.train_per_month,len(origins)),dtype=int)]
+            elif args.confirm_per_month is not None:
+                origins=[origins[i] for i in np.linspace(0,len(origins)-1,min(args.confirm_per_month,len(origins)),dtype=int)]
             for r in origins:
                 for seed in seeds:
                     agents=[]
@@ -127,7 +136,7 @@ def main():
         return r["regularized_eur_day"] if r["feasible"] else -np.inf
     if args.smoke: candidates=candidates[:2]
     best=max(candidates,key=objective)
-    if not args.smoke:
+    if not args.smoke and not args.fast:
         # Coordinate sweep on each model gain, then each slope group.
         for i in range(3):
             trials=[best]
@@ -143,7 +152,7 @@ def main():
             best=max(trials,key=objective)
     if not np.isfinite(objective(best)): raise RuntimeError("No feasible PWL candidate")
     write_json(args.out/"frozen_parameters.json",dict(gains=dict(zip(NAMES,best[0])),
-        slope_shifts_eur_kwh=best[1],selection="March-July development",score=evaluate("pwl",*best,"train")))
+        slope_shifts_eur_kwh=best[1],selection="screened development origins" if args.fast else "March-July development",score=evaluate("pwl",*best,"train")))
     for mode,g,s in (("linear",TEACHER,ZERO),("linear",FROZEN16A,ZERO),
                       ("pwl",(1.,1.,1.),ZERO),("pwl",*best)):
         evaluate(mode,g,s,"confirmation")
