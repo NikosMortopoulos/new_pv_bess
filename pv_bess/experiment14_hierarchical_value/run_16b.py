@@ -52,6 +52,10 @@ def main():
     cap=env.plant.battery.e_max_kwh; common=m["seed_terminal_eur_kwh"]
     train_months=[] if args.fixed_all else ([3] if args.smoke else ([3,5,7] if args.fast else [3,4,5,6,7]))
     confirmation=[8] if args.smoke else [8,9]
+    if m.get("seasonal_protocol"):
+        if not args.fixed_all: p.error("Seasonal models require --fixed-all (no holdout tuning)")
+        if args.seeds>len(m["seeds"]): p.error("Requested seeds not in seasonal archive")
+        confirmation=sorted({r["month"] for r in m["origins"] if r["split"]=="validation"})
     args.out.mkdir(parents=True,exist_ok=False)
     meta=dict(complete=False,source=m["commit"],smoke=args.smoke,fast=args.fast,fixed_all=args.fixed_all,confirm_per_month=args.confirm_per_month,train_months=train_months,
               confirmation_months=confirmation,seeds=seeds,train_per_month=args.train_per_month,
@@ -63,7 +67,12 @@ def main():
     banks={}; memo={}; rows=[]; summaries=[]
 
     def bank(month):
-        if month not in banks: banks[month]=build_month(env,fs,proto,m,month)
+        if month not in banks:
+            if m.get("seasonal_protocol"):
+                from run_seasonal_values import seasonal_bank
+                origins,value,caches,risk,_=seasonal_bank(env,fs,m,month)
+                banks[month]=(origins,value,caches,risk)
+            else: banks[month]=build_month(env,fs,proto,m,month)
         return banks[month]
 
     def evaluate(mode,gains,shifts,split):
@@ -171,3 +180,4 @@ def main():
 
 if __name__=="__main__":
     main()
+
