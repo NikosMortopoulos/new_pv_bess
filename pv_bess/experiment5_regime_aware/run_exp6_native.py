@@ -336,7 +336,7 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
         cons += [e[-1]+slack[0]>=lower,e[-1]-slack[1]<=upper]
         obj-=terminal_penalty*cp.sum(slack)
     if terminal_curve is not None:
-        continuation, cc = terminal_pwl(e[-1], *terminal_curve)
+        continuation, cc = terminal_pwl(e[-1], *terminal_curve, concave_fast=True)
         obj += continuation; cons += cc
     elif remaining:
         obj+=value*e[-1]
