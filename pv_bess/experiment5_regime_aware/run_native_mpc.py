@@ -52,13 +52,21 @@ def meter_constraints(pv, battery, export_cap, import_cap, rating):
     return ex, im, cons
 
 
-def terminal_pwl(energy, knots, values):
+def terminal_pwl(energy, knots, values, *, concave_fast=False):
     """Exact graph of a one-dimensional piecewise-linear continuation value."""
     knots, values = np.asarray(knots,float), np.asarray(values,float)
     if (knots.ndim != 1 or len(knots)<2 or values.shape!=knots.shape
             or not np.isfinite(knots).all() or not np.isfinite(values).all()
             or np.any(np.diff(knots)<=0)):
         raise ValueError("Invalid terminal value curve")
+    # Exact hypograph formulation for maximization of a concave PWL curve.
+    # Default remains the exact graph for callers that require equality.
+    slopes = np.diff(values)/np.diff(knots)
+    if concave_fast and np.all(np.diff(slopes)<=0):
+        v = cp.Variable()
+        centered = values-values[len(values)//2]
+        return v, [energy>=knots[0], energy<=knots[-1],
+                   v<=centered[:-1]+cp.multiply(slopes, energy-knots[:-1])]
     w = cp.Variable(len(knots),nonneg=True)
     z = cp.Variable(len(knots)-1,boolean=True)
     constraints = [cp.sum(w)==1, cp.sum(z)==1, energy==knots@w,
