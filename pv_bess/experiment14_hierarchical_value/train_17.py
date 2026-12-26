@@ -45,8 +45,12 @@ def groups_for(meta,mask):
 def fit(X,Y,meta,model,name,epochs,decision_epochs,seed):
     # July is internal tuning/early stopping only. August/September never used
     # to update any network parameters or select epochs.
-    train=meta.split.eq("train").to_numpy() & (meta.origin.str.slice(5,7).astype(int).to_numpy()<7)
-    dev=meta.split.eq("train").to_numpy() & ~train
+    if meta.split.eq("development").any():
+        train=meta.split.eq("train").to_numpy()
+        dev=meta.split.eq("development").to_numpy()
+    else:
+        train=meta.split.eq("train").to_numpy() & (meta.origin.str.slice(5,7).astype(int).to_numpy()<7)
+        dev=meta.split.eq("train").to_numpy() & ~train
     val=meta.split.eq("validation").to_numpy()
     if not train.any() or not dev.any() or not val.any(): raise ValueError("Missing chronological split")
     _,prep=preprocess(X[train]);Z,_=preprocess(X,prep)
@@ -134,7 +138,10 @@ def main():
     p.add_argument("--seed",type=int,default=17)
     a=p.parse_args()
     if min(a.epochs,a.decision_epochs)<1:p.error("Positive epochs required")
-    root=a.models;out=a.out;out.mkdir(parents=True,exist_ok=False)
+    root=a.models;out=a.out
+    manifest=read(root/"manifest.json")
+    if not manifest["complete"]: raise ValueError("Complete collection before fitting")
+    out.mkdir(parents=True,exist_ok=False)
     m=read(root/"models.json")
     models={"midnight":m["early48h"],"intraday":read(root/"intraday_model.json"),"flex":read(root/"d1_model.json")}
     bundles={k:{} for k in ("supervised","decision_focused")};rows=[];changes={}
@@ -152,8 +159,12 @@ def main():
         write(folder/"d1_model.json",models["flex"])
     pd.DataFrame(rows).to_csv(out/"metrics.csv",index=False)
     write(out/"training_manifest.json",dict(complete=True,method="reduced differentiable inventory decision and matched forecast-cash-plus-downstream ranking",seed=a.seed,epochs=a.epochs,
-        decision_epochs=a.decision_epochs,training="March-June",early_stop="July",validation="August-September",
-        test_unused="October-December",prices_eur_kwh=PRICES.tolist(),rho=RHO,parameter_change_l2=changes))
+        decision_epochs=a.decision_epochs,training=manifest.get("train_months","March-June"),
+        early_stop="Explicit disjoint development windows" if manifest.get("seasonal_protocol") else "July",
+        validation=manifest.get("holdout_months","August-September"),
+        test_unused=None if manifest.get("seasonal_protocol") else "October-December",
+        seasonal_protocol=manifest.get("seasonal_protocol",False),
+        prices_eur_kwh=PRICES.tolist(),rho=RHO,parameter_change_l2=changes))
     print(pd.DataFrame(rows).to_string(index=False),flush=True)
     print("Parameter L2 changes:",changes,flush=True)
 
