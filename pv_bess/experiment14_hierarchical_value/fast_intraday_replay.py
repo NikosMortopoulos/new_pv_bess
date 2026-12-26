@@ -28,6 +28,17 @@ def clone(env,agent,obs,fs):
     for name in ("forecast_cache","downside_cache"):
         value=getattr(agent,name,None)
         if value is not None:memo[id(value)]=value
+    # The D1 agent caches a compiled CVXPY problem, including a native
+    # Clarabel DefaultSolver that cannot be pickled/deep-copied. This cache
+    # is only needed to build/solve D1, not to execute the accepted schedule.
+    # Never discard it if the day-ahead gate is still open. Keep the parent
+    # cache intact and preserve every other field in the branch.
+    d1_cache=getattr(agent,"_d1_cache",None)
+    if d1_cache is not None:
+        mask=np.asarray(obs.get("action_mask",[]),float)
+        if mask.size==0 or mask.flat[0]>.5 or int(env.t)<=0:
+            raise SnapshotUnavailable("Cannot omit compiled D1 cache before commitment")
+        memo[id(d1_cache)]=None
     try:
         e,a,o=copy.deepcopy((env,agent,obs),memo)
     except Exception as exc:
