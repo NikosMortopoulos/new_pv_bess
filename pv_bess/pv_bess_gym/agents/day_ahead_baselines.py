@@ -404,13 +404,20 @@ class DayAheadOptimizedDARBCAgent:
                     or not np.isfinite(knots).all() or not np.isfinite(values).all()
                     or np.any(np.diff(knots) <= 0)):
                 raise ValueError("Invalid D1 terminal curve")
-            w = cp.Variable(len(knots), nonneg=True)
-            z = cp.Variable(len(knots)-1, boolean=True)
-            constraints += [cp.sum(w)==1, cp.sum(z)==1, energy[-1]==knots@w,
-                            w[0]<=z[0], w[-1]<=z[-1]]
-            if len(knots)>2:
-                constraints += [w[1:-1]<=z[:-1]+z[1:]]
-            terminal_term = values@w
+            slopes = np.diff(values)/np.diff(knots)
+            if np.all(np.diff(slopes)<=0):
+                # Exact concave PWL maximization via the hypograph (LP).
+                terminal_term = cp.Variable()
+                constraints += [energy[-1]>=knots[0], energy[-1]<=knots[-1],
+                    terminal_term<=values[:-1]+cp.multiply(slopes,energy[-1]-knots[:-1])]
+            else:
+                w = cp.Variable(len(knots), nonneg=True)
+                z = cp.Variable(len(knots)-1, boolean=True)
+                constraints += [cp.sum(w)==1, cp.sum(z)==1, energy[-1]==knots@w,
+                                w[0]<=z[0], w[-1]<=z[-1]]
+                if len(knots)>2:
+                    constraints += [w[1:-1]<=z[:-1]+z[1:]]
+                terminal_term = values@w
         problem = cp.Problem(cp.Maximize(revenue - penalty + terminal_term - aux_unserved_cost), constraints)
         handles = {
             "pv": pv, "dam": dam, "up_sum": up_sum, "down_sum": down_sum, "e_init": e_init,
