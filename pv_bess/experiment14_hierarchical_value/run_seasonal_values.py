@@ -19,6 +19,7 @@ import pandas as pd
 from run_15a import (ROOT, context_row, native_rollout, d1_context, d1_example,
                      intraday_branch, intraday_context, fit_and_evaluate, fit_extra, file_hash)
 from fast_intraday_replay import replay_branches, assert_parity, SnapshotUnavailable
+from exact_solve_cache import configure as configure_solve, statistics as solve_statistics
 from pv_bess_gym.benchmark.tasks import load_protocol, make_task_env
 from features_stage2 import VintageFeatureSpace
 from run_stage3_skill import eligible_days
@@ -309,9 +310,18 @@ def init_worker(xlsx):
 
 def run_job(env,fs,r,seed,args,m,caches,risk,value):
     start=time.perf_counter()
+    # Do not let memoization hide discrepancies in the monthly native
+    # prefix-vs-full replay audit.
+    configure_solve(args.cache_identical_solves and not args.verify_prefix,args.profile_solves)
     agent_for=make_agent_factory(env,fs,caches,risk,value,m)
     supported,checked=collect(env,fs,r,seed,agent_for,args,m)
-    return r,seed,time.perf_counter()-start,supported,checked
+    seconds=time.perf_counter()-start
+    stats=solve_statistics() if args.cache_identical_solves or args.profile_solves else {}
+    if stats:
+        path=args.out/"jobs"/r["origin"]/f"seed{seed}"/f"runtime_{args.stage}.json"
+        write(path,dict(seconds=seconds,cache_enabled=args.cache_identical_solves and not args.verify_prefix,
+                        profile_enabled=args.profile_solves,**stats))
+    return r,seed,seconds,supported,checked,stats
 
 def worker_job(r,seed,args,m,caches,risk,value):
     return run_job(_worker_env,_worker_fs,r,seed,args,m,caches,risk,value)
@@ -331,6 +341,8 @@ def main():
     p.add_argument("--resume",action="store_true")
     p.add_argument("--reuse-prefix",action="store_true",help="Copy native state at gates; audit against full replay before enabling each month")
     p.add_argument("--workers",type=int,default=1,help="Independent origin-seed worker processes; start with 2 on Windows")
+    p.add_argument("--cache-identical-solves",action="store_true",help="Strictly audited memoization of EXACT repeated native MPC calls (first repeat is solved)")
+    p.add_argument("--profile-solves",action="store_true",help="Record native solve timing, CVXPY compilation and reported backend time")
     p.add_argument("--plan-only",action="store_true",help="Print eligible date and job counts without simulating")
     args=p.parse_args()
     if args.smoke:
@@ -383,12 +395,18 @@ def main():
               for r in origins for seed in seeds)
     def report(result):
         nonlocal n
-        r,seed,seconds,supported,checked=result;n+=1
+        r,seed,seconds,supported,checked,stats=result;n+=1
         elapsed=time.perf_counter()-start
         eta=elapsed/n*max(0,total-n)/3600
         print(f"{r['split']} {r['origin']} seed={seed} {args.stage} complete "
               f"({seconds/60:.1f} min/job; {n}/{total} this run; rough ETA {eta:.1f} h)",flush=True)
         if checked:print(f"Verified {checked} fast branches against original replay",flush=True)
+        if stats:
+            print(f"  MPC calls={stats['mpc_calls']} native={stats['original_mpc_calls']} "
+                  f"verified repeats={stats['verified_repeat_calls']} cache hits={stats['cache_hits']}; "
+                  f"CVXPY wall={stats['cvxpy_wall_s']:.1f}s compilation={stats['compilation_s']:.1f}s "
+                  f"({stats['compilation_measured']} measured) solver={stats['solver_reported_s']:.1f}s "
+                  f"({stats['solver_time_measured']} measured)",flush=True)
         return supported,checked
     def job_inputs(r):
         cc={d:caches[d] for d in r["days"]}
