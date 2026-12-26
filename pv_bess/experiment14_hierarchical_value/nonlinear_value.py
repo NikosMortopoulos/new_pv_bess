@@ -101,7 +101,8 @@ class NonlinearAgent(CalibratedAgent):
         if end==self.env.episode_len:
             return self._d1_terminal_curve
         a=self.gains["intraday"]
-        if not (a or any(self.shifts[2:])) or not 24<=end<=72:
+        slots=self.models["intraday"].get("branch_slots",[24,48,72])
+        if not (a or any(self.shifts[2:])) or not min(slots)<=end<=max(slots):
             return None
         ctx=projected_context(self,obs,end)
         curve=calibrated_curve(self.models["intraday"],ctx,self.battery_cfg.e_max_kwh,
