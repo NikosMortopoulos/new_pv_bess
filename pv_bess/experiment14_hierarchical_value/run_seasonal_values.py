@@ -10,11 +10,15 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import os
+import time
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import numpy as np
 import pandas as pd
 
 from run_15a import (ROOT, context_row, native_rollout, d1_context, d1_example,
-                     intraday_branch, fit_and_evaluate, fit_extra, file_hash)
+                     intraday_branch, intraday_context, fit_and_evaluate, fit_extra, file_hash)
+from fast_intraday_replay import replay_branches, assert_parity, SnapshotUnavailable
 from pv_bess_gym.benchmark.tasks import load_protocol, make_task_env
 from features_stage2 import VintageFeatureSpace
 from run_stage3_skill import eligible_days
@@ -146,6 +150,28 @@ def cached_rollout(env,days,seed,soc,agent_for,folder):
     result=native_rollout(env,days,seed,soc,agent_for,folder)
     write(marker,result);return result
 
+def fast_day(env,fs,agent_for,day,seed,baseline,daydir,slots,socs,tail,verify):
+    def path(t,soc):return daydir/"branches"/f"t{t}_soc{soc:g}.json"
+    pending=[(t,soc) for t in slots for soc in socs if not path(t,soc).exists()]
+    checked=0;deferred=[]
+    try:
+        for t,soc,branch,ctx in replay_branches(env,fs,agent_for,day,seed,pending,baseline,tail,intraday_context):
+            job=dict(branch=branch,context=ctx)
+            if verify:deferred.append((t,soc,job))
+            else:write(path(t,soc),job)
+    except SnapshotUnavailable as exc:
+        print(f"Snapshot unavailable; falling back to original replay: {exc}",flush=True)
+        return False,0
+    # The reference replay resets env, so verify only AFTER the shared prefix
+    # generator completes. Never publish unverified jobs during this audit.
+    for t,soc,job in deferred:
+        b,z=intraday_branch(env,fs,agent_for,day,seed,t,soc,baseline,tail)
+        assert_parity(job,dict(branch=b,context=z))
+        # Keep the original result for the audited labels.
+        write(path(t,soc),dict(branch=b,context=z));checked+=1
+    return True,checked
+
+
 def collect(env,fs,r,seed,agent_for,args,m):
     dest=args.out/"jobs"/r["origin"]/f"seed{seed}"
     dest.mkdir(parents=True,exist_ok=True)
@@ -162,12 +188,13 @@ def collect(env,fs,r,seed,agent_for,args,m):
         ref=next(x["total_value_eur"] for x in rows if np.isclose(x["initial_soc"],.5))
         for row in rows:row["relative_value_eur"]=row["total_value_eur"]-ref
         write(marker,rows)
-    if args.stage=="inventory":return
+    if args.stage=="inventory":return True,0
     done=dest/"all_values.json"
-    if done.exists():return
+    if done.exists():return True,0
     extra={"d1":[],"intraday":[],"intraday_context":[]}
     variants=VARIANTS if not args.smoke else VARIANTS[:1]
     day_slots=m["intraday_slots"];intraday_socs=m["intraday_soc_grid"]
+    supported=True;checked=0
     for i,day in enumerate(r["days"]):
         date=str(env.day_date(day));daydir=dest/f"day{i+1}"
         daydir.mkdir(exist_ok=True)
@@ -195,6 +222,10 @@ def collect(env,fs,r,seed,agent_for,args,m):
             row=d1_example(folder,date,r["split"],seed,.5,tag,ctx)
             if row is not None:extra["d1"].append(row)
         baseline=pd.read_csv(baseline_dir/"native_steps_1.csv")
+        if args.reuse_prefix and supported:
+            supported,n_checked=fast_day(env,fs,agent_for,day,seed,baseline,daydir,
+                day_slots,intraday_socs,common,args.verify_prefix)
+            checked+=n_checked
         for t in day_slots:
             group=[];features=None
             for soc in intraday_socs:
@@ -214,6 +245,7 @@ def collect(env,fs,r,seed,agent_for,args,m):
             extra["intraday_context"].append(dict(origin=date,split=r["split"],activation_seed=seed,branch_slot=t,**features))
         print(f"  {date} seed={seed}: D1 candidates + {len(day_slots)} V3 gates complete",flush=True)
     write(done,extra)
+    return supported,checked
 
 def assemble(args,fs,env,m,finish):
     rows=[];ctxs=[];extra={"d1":[],"intraday":[],"intraday_context":[]}
@@ -254,6 +286,37 @@ def assemble(args,fs,env,m,finish):
         write(path,model)
     m["complete"]=True;write(args.out/"manifest.json",m)
 
+def make_agent_factory(env,fs,caches,risk,value,m):
+    def agent_for(day,incoming):
+        a=PilotAgent(env,fs,caches[day],[],"original",True,True,value,.5,25.,
+            backed_trade=True,rt_tracking="all",imbalance_reward=False,downside_cache=risk,
+            midnight_value=m["seed_terminal_eur_kwh"],feasibility_recovery=True,cycling_penalty_eur_mwh=40.)
+        a.config.reserve_buffer_mode="proportional";a.config.feasibility_recovery=True
+        a.config.terminal_energy_value_eur_per_kwh=m["seed_terminal_eur_kwh"]
+        a.config.throughput_penalty_eur_mwh+=20.
+        return a
+    return agent_for
+
+
+_worker_env=None
+_worker_fs=None
+
+def init_worker(xlsx):
+    global _worker_env,_worker_fs
+    proto=load_protocol(ROOT/"configs/journal.yaml")
+    _worker_env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=20.)
+    _worker_fs=VintageFeatureSpace(_worker_env,96,xlsx)
+
+def run_job(env,fs,r,seed,args,m,caches,risk,value):
+    start=time.perf_counter()
+    agent_for=make_agent_factory(env,fs,caches,risk,value,m)
+    supported,checked=collect(env,fs,r,seed,agent_for,args,m)
+    return r,seed,time.perf_counter()-start,supported,checked
+
+def worker_job(r,seed,args,m,caches,risk,value):
+    return run_job(_worker_env,_worker_fs,r,seed,args,m,caches,risk,value)
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out",type=Path,required=True)
@@ -266,10 +329,13 @@ def main():
     p.add_argument("--max-jobs",type=int,default=0,help="Stop after N newly completed origin-seed jobs, then --resume")
     p.add_argument("--smoke",action="store_true")
     p.add_argument("--resume",action="store_true")
+    p.add_argument("--reuse-prefix",action="store_true",help="Copy native state at gates; audit against full replay before enabling each month")
+    p.add_argument("--workers",type=int,default=1,help="Independent origin-seed worker processes; start with 2 on Windows")
     p.add_argument("--plan-only",action="store_true",help="Print eligible date and job counts without simulating")
     args=p.parse_args()
     if args.smoke:
         args.seeds=1;args.branch_slots=[48];args.train_per_month=args.val_per_month=1
+    if args.workers<1:p.error("Positive worker count required")
     if args.seeds<1 or min(args.train_per_month,args.val_per_month,args.max_jobs)<0 or not args.branch_slots or len(set(args.branch_slots))!=len(args.branch_slots) or not all(0<t<96 and t%2==0 for t in args.branch_slots):
         p.error("Invalid seeds, counts or branch slots")
     proto_path=ROOT/"configs/journal.yaml";proto=load_protocol(proto_path)
@@ -305,29 +371,64 @@ def main():
         if m["complete"]:print("Already complete");return
     else:
         args.out.mkdir(parents=True,exist_ok=False);write(manifest_path,m)
-    n=0
+    n=0;start=time.perf_counter();executor=None
+    # New child processes inherit these BLAS/OpenMP limits. The controller's
+    # solver options and formulation are unchanged. HiGHS may still use threads.
+    if args.workers>1:
+        for key in ("OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS"):
+            os.environ[key]="1"
+        executor=ProcessPoolExecutor(max_workers=args.workers,initializer=init_worker,initargs=(args.xlsx,))
+    marker="inventory.json" if args.stage=="inventory" else "all_values.json"
+    total=sum(not (args.out/"jobs"/r["origin"]/f"seed{seed}"/marker).exists()
+              for r in origins for seed in seeds)
+    def report(result):
+        nonlocal n
+        r,seed,seconds,supported,checked=result;n+=1
+        elapsed=time.perf_counter()-start
+        eta=elapsed/n*max(0,total-n)/3600
+        print(f"{r['split']} {r['origin']} seed={seed} {args.stage} complete "
+              f"({seconds/60:.1f} min/job; {n}/{total} this run; rough ETA {eta:.1f} h)",flush=True)
+        if checked:print(f"Verified {checked} fast branches against original replay",flush=True)
+        return supported,checked
+    def job_inputs(r):
+        cc={d:caches[d] for d in r["days"]}
+        keys={k for c in cc.values() for k in c}
+        rr=None if risk is None else {k:risk[k] for k in keys}
+        return cc,rr
     try:
         for month in sorted({r["month"] for r in origins}):
             selected=[r for r in origins if r["month"]==month]
             pending=[(r,seed) for r in selected for seed in seeds if not
-                     (args.out/"jobs"/r["origin"]/f"seed{seed}"/
-                     ("inventory.json" if args.stage=="inventory" else "all_values.json")).exists()]
+                     (args.out/"jobs"/r["origin"]/f"seed{seed}"/marker).exists()]
+            if args.max_jobs:pending=pending[:max(0,args.max_jobs-n)]
             if not pending:continue
             _,value,caches,risk,meta=seasonal_bank(env,fs,m,month)
             m["fit"][str(month)]=meta;write(manifest_path,m)
             print(f"Month {month}: {meta['fit_mode']} ({len(meta['train_dates'])} forecast train days)",flush=True)
-            def agent_for(day,incoming):
-                a=PilotAgent(env,fs,caches[day],[],"original",True,True,value,.5,25.,
-                    backed_trade=True,rt_tracking="all",imbalance_reward=False,downside_cache=risk,
-                    midnight_value=m["seed_terminal_eur_kwh"],feasibility_recovery=True,cycling_penalty_eur_mwh=40.)
-                a.config.reserve_buffer_mode="proportional";a.config.feasibility_recovery=True
-                a.config.terminal_energy_value_eur_per_kwh=m["seed_terminal_eur_kwh"]
-                a.config.throughput_penalty_eur_mwh+=20.
-                return a
-            for r,seed in pending:
-                collect(env,fs,r,seed,agent_for,args,m)
-                n+=1;print(f"{r['split']} {r['origin']} seed={seed} {args.stage} complete",flush=True)
-                if args.max_jobs and n>=args.max_jobs:return
+            fast=args.reuse_prefix and args.stage=="all"
+            # Verify the original and copied state on the first newly collected
+            # job in this monthly forecast bank BEFORE launching other jobs.
+            if fast:
+                while pending:
+                    r,seed=pending.pop(0);local=argparse.Namespace(**vars(args))
+                    local.verify_prefix=True
+                    cc,rr=job_inputs(r)
+                    supported,checked=report(run_job(env,fs,r,seed,local,m,cc,rr,value))
+                    if not supported:fast=False;break
+                    if checked:break
+            local=argparse.Namespace(**vars(args));local.reuse_prefix=fast;local.verify_prefix=False
+            if executor is None:
+                for r,seed in pending:
+                    cc,rr=job_inputs(r)
+                    report(run_job(env,fs,r,seed,local,m,cc,rr,value))
+            else:
+                futures=[]
+                for r,seed in pending:
+                    cc,rr=job_inputs(r)
+                    futures.append(executor.submit(worker_job,r,seed,local,m,cc,rr,value))
+                for future in as_completed(futures):report(future.result())
+            if args.max_jobs and n>=args.max_jobs:return
     finally:
+        if executor is not None:executor.shutdown(wait=True,cancel_futures=True)
         assemble(args,fs,env,m,args.stage=="all" and not args.max_jobs)
 if __name__=="__main__":main()
