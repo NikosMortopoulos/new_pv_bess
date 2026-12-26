@@ -28,9 +28,10 @@ def main():
     p.add_argument("--reg",type=float,default=2.)
     p.add_argument("--smoke",action="store_true")
     p.add_argument("--fast",action="store_true",help="Screen 5 fixed PWL gain configurations on 3 development origins, no slope search")
+    p.add_argument("--fixed-all",action="store_true",help="Evaluate teacher and full pretrained/DFT models; no gain or slope calibration")
     p.add_argument("--confirm-per-month",type=int,default=None,help="Limit confirmation origins per month; default 2 in fast mode, all otherwise")
     args=p.parse_args()
-    if args.fast and args.smoke: p.error("Choose --fast or --smoke")
+    if sum(map(bool,(args.fast,args.smoke,args.fixed_all)))>1: p.error("Choose only one experiment mode")
     if args.confirm_per_month is not None and args.confirm_per_month<1: p.error("Invalid confirmation count")
     if args.fast:
         args.train_per_month=1
@@ -49,10 +50,10 @@ def main():
     env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=m["degradation_eur_mwh"])
     fs=VintageFeatureSpace(env,96,args.xlsx)
     cap=env.plant.battery.e_max_kwh; common=m["seed_terminal_eur_kwh"]
-    train_months=[3] if args.smoke else ([3,5,7] if args.fast else [3,4,5,6,7])
+    train_months=[] if args.fixed_all else ([3] if args.smoke else ([3,5,7] if args.fast else [3,4,5,6,7]))
     confirmation=[8] if args.smoke else [8,9]
     args.out.mkdir(parents=True,exist_ok=False)
-    meta=dict(complete=False,source=m["commit"],smoke=args.smoke,fast=args.fast,confirm_per_month=args.confirm_per_month,train_months=train_months,
+    meta=dict(complete=False,source=m["commit"],smoke=args.smoke,fast=args.fast,fixed_all=args.fixed_all,confirm_per_month=args.confirm_per_month,train_months=train_months,
               confirmation_months=confirmation,seeds=seeds,train_per_month=args.train_per_month,
               slope_step=args.slope_step,regularization=args.reg,common_salvage=common,
               source_models={n:file_hash(args.models/n) for n in ("models.json","intraday_model.json","d1_model.json","manifest.json")})
@@ -125,6 +126,13 @@ def main():
         pd.DataFrame(summaries).to_csv(args.out/"summary.csv",index=False)
         return summary
 
+    if args.fixed_all:
+        evaluate("linear",TEACHER,ZERO,"confirmation")
+        evaluate("pwl",(1.,1.,1.),ZERO,"confirmation")
+        meta.update(complete=True,selected_gains=dict(zip(NAMES,(1.,1.,1.))),selected_slope_shifts=ZERO)
+        write_json(args.out/"manifest.json",meta)
+        print(pd.DataFrame(summaries).to_string(index=False),flush=True)
+        return
     evaluate("linear",TEACHER,ZERO,"train")
     evaluate("linear",FROZEN16A,ZERO,"train")
     # Full PWL deployment, plus model ablations, and calibrated slope groups.
