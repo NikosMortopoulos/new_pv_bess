@@ -27,6 +27,22 @@ def load_models(folder):
 def predict(model, context):
     """Use training-only imputation and normalization serialized by Exp15."""
     x = np.array([context[k] for k in model["feature_names"]], dtype=float)
+    if model.get("model_type") in ("mlp_concave","mlp_scalar"):
+        # Serialized actual network weights; same normalization and nonlinear
+        # decoder as the differentiable training runner.
+        med, mean, scale = (np.asarray(model[k],float) for k in ("median","mean","scale"))
+        z=np.clip((np.where(np.isfinite(x),x,med)-mean)/scale,-6.,6.)
+        params=[np.asarray(p,float) for p in model["mlp_params"]]
+        for j in range(0,len(params),2):
+            z=z@params[j]+params[j+1]
+            if j+2<len(params): z=np.tanh(z)
+        if model["model_type"]=="mlp_concave":
+            from differentiable_values import decode_curve
+            z=decode_curve(z[None,:],np.asarray(model["soc_knots"])*model["energy_capacity_kwh"])[0][0]
+        else:
+            z=z*100.
+        if not np.isfinite(z).all(): raise ValueError("Nonfinite MLP prediction")
+        return z
     med, mean, scale = (np.asarray(model[k], float) for k in ("median", "mean", "scale"))
     z = (np.where(np.isfinite(x), x, med) - mean) / scale
     y = np.asarray(model["intercept"], float) + z @ np.asarray(model["coef"], float)
