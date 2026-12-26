@@ -59,3 +59,13 @@ full gain preserves bounded pretrained segment slopes; low/high shifts alter
 only their respective segments. Full native MILP execution and baseline parity
 must still be checked in the original environment; the runner includes the
 archived teacher parity gate. No performance claim until that passes.
+
+## Faster screening
+
+```powershell
+python experiment14_hierarchical_value/run_16b.py --models outputs/exp15e_strong_cycling --out outputs/exp16b_fast --fast
+```
+
+Fast mode uses one origin in March, May and July, evaluates five fixed PWL gain configurations, and skips the coordinate/slope search. It confirms on two disjoint origins per month in August and September by default. Use `--confirm-per-month 4` for all archived confirmation windows. This is a screening experiment, not full slope fine-tuning. All rollouts still use the full native simulator and carry SOC across consecutive days.
+
+Concave PWL continuation curves are now optimized with an exact continuous hypograph formulation; nonconcave curves retain their original binary segment representation. This preserves the objective rather than imposing concavity.
