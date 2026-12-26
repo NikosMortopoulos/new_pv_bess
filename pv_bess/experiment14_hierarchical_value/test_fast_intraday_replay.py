@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 import numpy as np
 import pandas as pd
-from fast_intraday_replay import replay_branches,assert_parity
+from fast_intraday_replay import replay_branches,assert_parity,clone,SnapshotUnavailable
 
 class Env:
     episode_len=8
@@ -14,7 +14,7 @@ class Env:
         self.rng=np.random.default_rng(options["activation_seed"])
         self.position=np.zeros(self.episode_len)
         return self._get_obs(),{}
-    def _get_obs(self):return {"physical":np.array([self.battery.soc])}
+    def _get_obs(self):return {"physical":np.array([self.battery.soc]),"action_mask":np.array([float(self.t==0),1.,1.])}
     def step(self,action):
         noise=float(self.rng.normal(0,.01));self.position[self.t]=action
         self.battery.soc=float(np.clip(self.battery.soc+action+noise,0,1))
@@ -22,10 +22,13 @@ class Env:
         return self._get_obs(),float(action+noise),self.t==self.episode_len,False,dict(
             dam_eur=.01,afrr_capacity_eur=.02,imbalance_kwh=noise,
             throughput_kwh=abs(action),shortfall_mwh=0.,scheduled_position_kw=action)
+class UncopyableSolver:
+    def __deepcopy__(self,memo):raise TypeError("cannot pickle DefaultSolver")
 class Agent:
     def __init__(self,env):self.env=env;self.forecast_cache={}
-    def reset(self):self.solve_failures=0;self.history=[]
+    def reset(self):self.solve_failures=0;self.history=[];self._d1_cache=None
     def act(self,obs):
+        if self.env.t==0:self._d1_cache=("compiled",UncopyableSolver(),{})
         self.history.append(self.env.t)
         self.solve_failures+=int(self.env.t%3==0)
         return .01*(1+len(self.history))-float(obs["physical"][0])*.1
@@ -66,4 +69,21 @@ def test_isolated_replays():
     for t,soc,b,z in results:
         assert_parity(dict(branch=b,context=z),reference(e,fs,factory,0,9,t,soc,df,.1))
     print("All 9 fast snapshots match reference, including RNG and agent counters")
-if __name__=="__main__":test_isolated_replays()
+def test_cache_safety():
+    e=Env();fs=object();a=Agent(e);a.reset()
+    obs,_=e.reset(options={"soc_init":.5,"activation_seed":9})
+    a._d1_cache=("compiled",UncopyableSolver(),{})
+    original=a._d1_cache
+    try:
+        clone(e,a,obs,fs)
+    except SnapshotUnavailable:pass
+    else:raise AssertionError("Cache dropped at open D1 gate")
+    obs,*_=e.step(a.act(obs))
+    original=a._d1_cache
+    copied,branch,_=clone(e,a,obs,fs)
+    assert a._d1_cache is original and branch._d1_cache is None
+    assert copied is not e and branch.env is copied
+    print("Non-copyable compiled D1 cache safely excluded only after commitment")
+
+if __name__=="__main__":
+    test_isolated_replays();test_cache_safety()
