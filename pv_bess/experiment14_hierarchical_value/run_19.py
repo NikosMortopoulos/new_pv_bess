@@ -34,6 +34,16 @@ def atomic_json(path, data):
     tmp.replace(path)
 
 
+def sweep_variants(totals, degradation=20.):
+    """Return distinct stable labels mapped to extra internal regularization."""
+    totals=sorted(set(float(x) for x in totals))
+    if not totals or not np.isfinite(totals).all() or min(totals)<degradation:
+        raise ValueError('Internal throughput totals must be finite and at least realized degradation')
+    names=[f'19B_strict_thr{v:.12g}' for v in totals]
+    if len(set(names))!=len(names): raise ValueError('Throughput labels collide')
+    return dict(zip(names,(v-degradation for v in totals)))
+
+
 def summarize(out):
     rows=[json.loads(p.read_text(encoding="utf-8")) for p in sorted((out/"completed").glob("*.json"))]
     if not rows:
@@ -45,10 +55,29 @@ def summarize(out):
           "native_violation_kw_sum","native_solve_failures","native_dispatch_failures",
           "native_planned_sidc_abs_imbalance_kwh","actual_negative_imbalance_cash_eur",
           "actual_id_spread_eur","audit_added_imbalance_kwh",
-          "audit_profitable_added_imbalance_kwh","audit_reference_failures"]
+          "audit_profitable_added_imbalance_kwh","audit_reference_failures",
+          "native_degradation_eur","audit_profitable_net_added_gates","audit_profitable_ref_added_gates"]
     norm=frame[["variant","season"]].copy()
     for c in cols:
-        norm[c+"_day"]=frame[c]/frame.days
+        if c in frame: norm[c+"_day"]=pd.to_numeric(frame[c],errors="coerce")/frame.days
+    if "internal_rt_throughput_eur_mwh" in frame:
+        for c in ("internal_rt_throughput_eur_mwh","internal_extra_throughput_eur_mwh","internal_d1_throughput_eur_mwh"):
+            norm[c]=pd.to_numeric(frame[c],errors="coerce")
+        norm["ac_equivalent_full_cycles_day"]=frame.native_ac_throughput_kwh/(2*frame.capacity_kwh*frame.days)
+        paired=[]
+        measures=["adjusted_eur","native_cash_eur","native_ac_throughput_kwh","native_abs_imbalance_kwh"]
+        for (season,seed),block in frame.groupby(["season","seed"]):
+            joints=block[block.internal_rt_throughput_eur_mwh.notna()]
+            for _,candidate in joints.iterrows():
+                for _,reference in block.iterrows():
+                    if reference.variant==candidate.variant or (reference.variant not in BASELINES and reference.internal_extra_throughput_eur_mwh!=0): continue
+                    if candidate.days!=reference.days: continue
+                    paired.append(dict(season=season,seed=seed,variant=candidate.variant,reference=reference.variant,
+                        **{m+"_delta_day":(candidate[m]-reference[m])/candidate.days for m in measures}))
+        if paired:
+            comparisons=pd.DataFrame(paired)
+            comparisons.to_csv(out/"paired_comparison.csv",index=False)
+            comparisons.groupby(["variant","reference"],sort=False)[[m+"_delta_day" for m in measures]].agg(["mean","count"]).to_csv(out/"paired_summary.csv")
     norm.groupby("variant",sort=False).mean(numeric_only=True).to_csv(out/"summary.csv")
     norm.groupby(["season","variant"],sort=False).mean(numeric_only=True).to_csv(out/"seasonal_summary.csv")
     print(norm.groupby("variant",sort=False).mean(numeric_only=True).round(3).to_string(),flush=True)
@@ -73,6 +102,8 @@ def main():
     p.add_argument("--resume",action="store_true")
     p.add_argument("--no-reference-audit",action="store_true",help="Skip costly no-trade reference solves and SIDC diagnostics")
     p.add_argument("--cycling-penalty",type=float,default=None,help="Extra regularization, in addition to realized degradation")
+    p.add_argument("--throughput-sweep",nargs="+",type=float,metavar="EUR_MWH",
+                   help="Compare only strict 19B at these TOTAL internal RT throughput costs, plus the two original benchmarks. Actual degradation remains 20 EUR/MWh.")
     p.add_argument("--salvage",type=float,default=.10626)
     a=p.parse_args()
     if (a.seeds<1 or a.epsilon<=0 or min(a.alpha,a.beta,*a.gains,a.salvage)<0
@@ -98,6 +129,13 @@ def main():
                       ("manifest.json","models.json","intraday_model.json","d1_model.json")}
     if not np.isfinite(cycling) or cycling<0:
         p.error("Invalid cycling regularization")
+    sweep=None
+    if a.throughput_sweep is not None:
+        if a.cycling_penalty is not None or a.variants!=list(NAMES) or a.models is not None:
+            p.error("Throughput sweep fixes variants to strict 19B and original benchmarks, no --cycling-penalty or --models")
+        try: sweep=sweep_variants(a.throughput_sweep,degradation)
+        except ValueError as exc: p.error(str(exc))
+        variants=[*sweep,*BASELINES]
     env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=degradation)
     if env.episode_len!=96 or not np.isclose(env.market.dt_h,.25) or env.options.settlement!="v2":
         raise RuntimeError("T1 native 96-slot settlement required")
@@ -116,6 +154,9 @@ def main():
                 optimizer_sha256=file_hash(ROOT/"experiment5_regime_aware/run_exp6_native.py"),
                 synthetic_sha256=file_hash(ROOT/"experiment5_regime_aware/synthetic_settlement.py"),
                 interpretation="development retrospective; frozen model training may overlap block dates")
+    if sweep is not None:
+        config["throughput_sweep_extra_by_variant"]=sweep
+        config["interpretation"]="19B strict-only paired throughput sweep; same native degradation for all variants"
     if a.resume:
         if not (a.out/"manifest.json").is_file(): p.error("No manifest to resume")
         if json.loads((a.out/"manifest.json").read_text(encoding="utf-8"))["config"]!=config:
@@ -140,6 +181,8 @@ def main():
         policies={n:SyntheticPolicy(samples,a.epsilon,al,be,a.confidence)
                   for n,al,be in ((NAMES[1],0.,0.),(NAMES[2],a.alpha,0.),
                                   (NAMES[3],0.,a.beta),(NAMES[4],a.alpha,a.beta))}
+        if sweep is not None:
+            policies={n:policies["19B_strict"] for n in sweep}
         risk={}
         for cache in caches.values():
             for key,(dam,_) in cache.items():
@@ -148,6 +191,7 @@ def main():
                 risk[key]=(stats,directional_penalties(stats,25.,25.,1.))
         for seed,name in pending:
             agents=[]
+            run_cycling=cycling if sweep is None else sweep.get(name,0.)
             def agent_for(day,incoming):
                 if name in BASELINES:
                     return build_registered_algorithm(name,env)
@@ -156,7 +200,7 @@ def main():
                     downside_cache=risk if name=="downside_no_reward" else None,
                     synthetic_policy=synthetic,synthetic_probabilities=traces if synthetic else None,
                     audit_sidc=not a.no_reference_audit,midnight_value=salvage,
-                    feasibility_recovery=True,cycling_penalty_eur_mwh=cycling)
+                    feasibility_recovery=True,cycling_penalty_eur_mwh=run_cycling)
                 cls=PilotAgent if models is None else CalibratedAgent
                 if models is not None:
                     opts.update(day=day,gains=a.gains,models=models,
@@ -192,7 +236,17 @@ def main():
                 audit_profitable_added_imbalance_kwh=sum(r["fixed_delivery_added_imbalance_kwh"] for r in audit
                     if r["forecast_settlement_trade_delta_eur"]>1e-6) if audited else None,
                 audit_reference_failures=sum(r["reference_status"]=="failed" for r in audit) if audited else None,
+                audit_profitable_net_added_gates=sum(r["forecast_settlement_trade_delta_eur"]>1e-6 and
+                    r["fixed_delivery_added_imbalance_kwh"]>.001 and
+                    r["planned_target_imbalance_kwh"]-r["fixed_delivery_no_trade_imbalance_kwh"]>.001 for r in audit) if audited else None,
+                audit_profitable_ref_added_gates=sum(r["forecast_settlement_trade_delta_eur"]>1e-6 and
+                    r["fixed_delivery_added_imbalance_kwh"]>.001 and r.get("target_delta_kwh",0.)>.001 for r in audit) if audited else None,
                 **result)
+            if sweep is not None:
+                row.update(capacity_kwh=E,
+                    internal_extra_throughput_eur_mwh=run_cycling if name in sweep else None,
+                    internal_rt_throughput_eur_mwh=degradation+run_cycling if name in sweep else None,
+                    internal_d1_throughput_eur_mwh=float(agents[0].config.throughput_penalty_eur_mwh) if agents else None)
             atomic_json(a.out/"completed"/f"{season}_seed{seed}_{name}.json",row)
             print(f"{season} {name} seed={seed} adjusted={row['adjusted_eur']:.2f} "
                   f"imbalance={row['native_abs_imbalance_kwh']:.1f} kWh",flush=True)
