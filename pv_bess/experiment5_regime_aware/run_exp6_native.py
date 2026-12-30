@@ -24,6 +24,7 @@ from run_mpc_horizons import fit_lookahead_regime,signal,FORECAST_STEPS
 from run_approach_a import FROZEN_WEIGHT,paired_block_ci
 from run_native_mpc import NativeEconomicAgent,meter_constraints,observed_activation_kw,TERMINAL_PENALTY,terminal_pwl
 from rt_tracking import meter_kw, reserve_feasible_interval, minimum_imbalance_interval
+from synthetic_settlement import fixed_delivery_trade_audit
 
 ROOT=Path(__file__).resolve().parent.parent
 H=32
@@ -266,7 +267,8 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
                  terminal_penalty=TERMINAL_PENALTY,midnight_value=None,diagnostics=None,
                  current_tracking_interval=None,imbalance_reward=True,downside_weights=None,
                  minimize_imbalance=False,imbalance_budgets=(),enforce_import_feasibility=False,
-                 native_options=None,cycling_penalty_eur_mwh=0.,terminal_curve=None):
+                 native_options=None,cycling_penalty_eur_mwh=0.,terminal_curve=None,
+                 synthetic_settlement=False):
     """One joint SIDC/dispatch lookahead, or RT-only with fixed position.
 
     trade=(start,stop,lower,upper), in local horizon coordinates. SIDC writes
@@ -292,6 +294,8 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
         w=np.asarray(downside_weights,float)
         if imbalance_reward or w.shape!=(n,2) or not np.isfinite(w).all() or np.any(w<=0):
             raise ValueError("Invalid directional penalties")
+    if synthetic_settlement and (imbalance_reward or downside_weights is None):
+        raise ValueError('Synthetic settlement requires positive directional premiums')
     y=None; newpos=position; cash=0.
     if trade is not None:
         lo,hi,lower,upper=trade
@@ -301,7 +305,8 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
         y=cp.Variable()
         cons += [y>=lower,y<=upper]
         newpos=position+mask*y
-        trade_price=id_price-price if imbalance_reward else id_price
+        trade_price=(np.zeros(n) if synthetic_settlement else
+                     id_price-price if imbalance_reward else id_price)
         cash=dt/1000.*float(np.sum(trade_price*mask))*y
         if backed_trade:
             # Back the newly traded NET position, not the adjustment itself.
@@ -321,7 +326,8 @@ def solve_in_day(bat,grid,dt,pv,price,id_price,e0,target,cu,cd,activation_now,
     # Controller regularization only. Native settlement and the battery's
     # actual degradation coefficient must not be modified by this term.
     planned_throughput=dt*cp.norm1(q+activation)
-    obj=dt/1000.*((price@m if imbalance_reward else 0.)-penalty)+cash-deg
+    reference_cash = id_price@m if synthetic_settlement else (price@m if imbalance_reward else 0.)
+    obj=dt/1000.*(reference_cash-penalty)+cash-deg
     if cycling_penalty_eur_mwh:
         obj-=cycling_penalty_eur_mwh/1000.*planned_throughput
     emin,emax=bat.soc_min*E,bat.soc_max*E
@@ -364,7 +370,14 @@ class PilotAgent(NativeEconomicAgent):
                  backed_trade=False,horizon_steps=H,terminal_penalty=TERMINAL_PENALTY,
                  midnight_value=None,rt_tracking="off",imbalance_reward=True,downside_cache=None,
                  counterfactual=False,imbalance_tolerance_kwh=.01,feasibility_recovery=False,
-                 cycling_penalty_eur_mwh=0.):
+                 cycling_penalty_eur_mwh=0.,synthetic_policy=None,synthetic_probabilities=None,
+                 audit_sidc=False):
+        self.synthetic_policy=synthetic_policy
+        self.synthetic_probabilities=synthetic_probabilities
+        self.audit_sidc=bool(audit_sidc)
+        if synthetic_policy is not None and (imbalance_reward or downside_cache is not None
+                or counterfactual or synthetic_probabilities is None):
+            raise ValueError('Synthetic settlement requires its own causal risk inputs')
         if rt_tracking not in ("off","gate","all"):
             raise ValueError("Invalid RT tracking mode")
         self.cycling_penalty_eur_mwh=float(cycling_penalty_eur_mwh)
@@ -400,6 +413,7 @@ class PilotAgent(NativeEconomicAgent):
         self.config.throughput_penalty_eur_mwh+=self.cycling_penalty_eur_mwh
 
     def reset(self):
+        self.sidc_speculation_records=[]
         super().reset()
         self.plan_stats={}; self.d1_solves=0; self.id_solves=0; self.id_failures=0
         self.id_abs_kwh=0.; self.scenario_days=[]
@@ -499,11 +513,15 @@ class PilotAgent(NativeEconomicAgent):
                 self.id_solves+=1
             downside_weights=None
             risk_rows=[]
+            tail_risk=None
             if not self.imbalance_reward:
                 stats=None
                 if self.downside_cache is not None:
                     stats,downside_weights=self.downside_cache[(int(self.env._i0),t)]
                     stats=stats[:n]; downside_weights=downside_weights[:n]
+                if self.synthetic_policy is not None:
+                    probs=self.synthetic_probabilities[(int(self.env._i0),t)][:n]
+                    stats,downside_weights,tail_risk=self.synthetic_policy.evaluate(dam[:n],context[t:end,2],probs)
                 for k in range(n):
                     row=dict(gate_t=t,delivery_t=t+k,
                         weight_long_eur_mwh=float(downside_weights[k,0]) if downside_weights is not None else self.risk,
@@ -512,6 +530,13 @@ class PilotAgent(NativeEconomicAgent):
                     if stats is not None:
                         row.update(zip(("loss_prob_long","loss_prob_short","expected_loss_long_eur_mwh",
                                         "expected_loss_short_eur_mwh"),map(float,stats[k])))
+                    if tail_risk is not None:
+                        reference=float(context[t+k,2])
+                        row.update(id_reference_eur_mwh=reference,
+                            synthetic_surplus_eur_mwh=reference-float(downside_weights[k,0]),
+                            synthetic_shortfall_eur_mwh=reference+float(downside_weights[k,1]),
+                            cvar_long_eur_mwh=float(tail_risk[k,0]),
+                            cvar_short_eur_mwh=float(tail_risk[k,1]))
                     risk_rows.append(row)
                 self.imbalance_risk_records.extend(risk_rows)
             diagnostics={}
@@ -554,7 +579,8 @@ class PilotAgent(NativeEconomicAgent):
                     current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
                             downside_weights=downside_weights,imbalance_budgets=budgets,
                             enforce_import_feasibility=self.counterfactual or self.feasibility_recovery,native_options=native_options,
-                            cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh,terminal_curve=terminal_curve)
+                            cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh,terminal_curve=terminal_curve,
+                            synthetic_settlement=self.synthetic_policy is not None)
                 self.plan_gate=t
                 if cf_row is not None:
                     abs_imb=self.dt_hours*np.abs(diagnostics["planned_imbalance_kw"])
@@ -571,6 +597,32 @@ class PilotAgent(NativeEconomicAgent):
                 if id_due:
                     self.planned_sidc_abs_imbalance_kwh+=diagnostics["planned_sidc_abs_imbalance_kwh"]
                     self.sidc_plans_checked+=1
+                    if self.audit_sidc:
+                        lo,hi=trade[:2]
+                        res=diagnostics['planned_imbalance_kw']
+                        ar=dict(gate_t=t,delivery_start=t+lo,delivery_stop=t+hi,adjustment_kw=float(y),
+                            planned_target_imbalance_kwh=float(self.dt_hours*np.abs(res[lo:hi]).sum()),
+                            **fixed_delivery_trade_audit(res[lo:hi],y,self.dt_hours,context[t+lo:t+hi,2],price[lo:hi]))
+                        self.sidc_speculation_records.append(ar)
+                        reference={}
+                        try:
+                            solve_in_day(self.battery_cfg,self.grid_cfg,self.dt_hours,
+                                pv,price,context[t:end,2],x[1],self.soc_target*self.battery_cfg.e_max_kwh,
+                                cu,cd,a,L-end,self.value,pos,self.risk,None,
+                                terminal_penalty=self.terminal_penalty,midnight_value=self.midnight_value,
+                                current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
+                                downside_weights=downside_weights,diagnostics=reference,
+                                enforce_import_feasibility=self.feasibility_recovery,native_options=native_options,
+                                cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh,terminal_curve=terminal_curve,
+                                synthetic_settlement=self.synthetic_policy is not None)
+                            ref=reference['planned_imbalance_kw']
+                            ar.update(reference_status='ok',
+                                reference_target_imbalance_kwh=float(self.dt_hours*np.abs(ref[lo:hi]).sum()),
+                                target_delta_kwh=float(self.dt_hours*(np.abs(res[lo:hi]).sum()-np.abs(ref[lo:hi]).sum())),
+                                objective_gain_eur=float(diagnostics['objective']-reference['objective']),
+                                terminal_energy_delta_kwh=float(diagnostics['terminal_energy_kwh']-reference['terminal_energy_kwh']))
+                        except (RuntimeError,cp.error.SolverError) as audit_exc:
+                            ar.update(reference_status='failed',reference_error=str(audit_exc))
                 if id_due:
                     action["intraday"]=self._clip_intraday(np.array([y],np.float32))
                     self.id_abs_kwh+=abs(float(action["intraday"][0]))*(target.stop-target.start)*self.dt_hours
@@ -601,7 +653,8 @@ class PilotAgent(NativeEconomicAgent):
                             current_tracking_interval=current_interval,imbalance_reward=self.imbalance_reward,
                             downside_weights=downside_weights,
                             enforce_import_feasibility=self.feasibility_recovery,
-                            native_options=native_options,cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh,terminal_curve=terminal_curve)
+                            native_options=native_options,cycling_penalty_eur_mwh=self.cycling_penalty_eur_mwh,terminal_curve=terminal_curve,
+                            synthetic_settlement=self.synthetic_policy is not None)
                     except (RuntimeError,cp.error.SolverError) as retry_exc:
                         event["no_trade_error"]=str(retry_exc)
                         self.sidc_no_trade_fallback_failures+=1
