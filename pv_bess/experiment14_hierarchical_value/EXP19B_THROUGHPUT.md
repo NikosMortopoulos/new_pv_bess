@@ -42,3 +42,32 @@ reserve and feasibility diagnostics, and fixed-delivery/no-trade audit metrics.
 The experiment is designed to find a profit/throughput trade-off, not maximize
 profit under a fictitious degradation charge. Treat the results as retrospective
 development evidence, not an independent held-out statistical result.
+
+
+## Lightweight directional risk premiums
+
+The strict synthetic floor stays at 5 EUR/MWh by default. Risk profiles add
+alpha times expected adverse ID-relative spread and beta times 95% CVaR.
+Profiles: mean10 (0.10, 0), mean25 (0.25, 0), mean50 (0.50, 0),
+tail025 (0, 0.025), combined (0.10, 0.025). Strict is (0,0).
+
+```powershell
+python experiment14_hierarchical_value/run_19.py --smoke --throughput-sweep 20 40 --light-risk --risk-throughput 40 --out outputs/exp19_light_smoke
+python experiment14_hierarchical_value/run_19.py --seasonal --throughput-sweep 20 30 40 60 80 100 --light-risk --risk-throughput 40 --out outputs/exp19_light_seasonal
+```
+
+With no names after --light-risk all five profiles are added. To select a subset,
+use e.g. --light-risk mean10 mean25 combined. The risk-throughput totals must
+be a subset of throughput-sweep so each risk variant has a matched strictly
+adverse comparator. To study interactions at two costs, use
+--risk-throughput 40 60. The two original benchmarks still run once per
+season/seed. All sweeps use native 20 EUR/MWh degradation and the same fixed
+terminal values, RT guard and forecast information. Risk premiums affect
+controller optimization, not actual market settlement.
+
+The seasonal example has six strict variants, five lightweight variants at
+40 EUR/MWh, and the two original controllers, totaling 156 controller-days.
+The paired summary compares light-risk variants with their matched strict
+variant, the strict 20-cost reference (when included), and original benchmarks.
+The manifest and summary record the numerical risk weights. Use a fresh
+output folder because older manifests have a different runner hash.

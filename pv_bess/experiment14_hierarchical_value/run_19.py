@@ -26,6 +26,13 @@ from synthetic_settlement import SyntheticPolicy
 NAMES=("19A_expected","19B_strict","19C_mean","19D_cvar","19E_combined",
        "downside_no_reward","da-opt-mpc","da-opt-id-mpc")
 BASELINES=NAMES[-2:]
+LIGHT_PROFILES={
+    "mean10": (0.10,0.),
+    "mean25": (0.25,0.),
+    "mean50": (0.50,0.),
+    "tail025": (0.,0.025),
+    "combined": (0.10,0.025),
+}
 
 
 def atomic_json(path, data):
@@ -42,6 +49,25 @@ def sweep_variants(totals, degradation=20.):
     names=[f'19B_strict_thr{v:.12g}' for v in totals]
     if len(set(names))!=len(names): raise ValueError('Throughput labels collide')
     return dict(zip(names,(v-degradation for v in totals)))
+
+
+def add_light_profiles(strict_sweep, risk_totals, profiles, degradation=20.):
+    """Expand selected strict totals, not the entire Cartesian product."""
+    chosen=sweep_variants(risk_totals,degradation)
+    if not set(chosen).issubset(strict_sweep):
+        raise ValueError("Risk throughput totals must also have matched strict variants")
+    selected=list(dict.fromkeys(profiles)) or list(LIGHT_PROFILES)
+    if any(n not in LIGHT_PROFILES for n in selected):
+        raise ValueError("Unknown lightweight risk profile")
+    expanded=dict(strict_sweep)
+    settings={n:{"profile":"strict","alpha":0.,"beta":0.} for n in strict_sweep}
+    for strict,extra in chosen.items():
+        for profile in selected:
+            name=strict.replace("strict",profile,1)
+            alpha,beta=LIGHT_PROFILES[profile]
+            expanded[name]=extra
+            settings[name]={"profile":profile,"alpha":alpha,"beta":beta}
+    return expanded,settings
 
 
 def summarize(out):
@@ -61,8 +87,8 @@ def summarize(out):
     for c in cols:
         if c in frame: norm[c+"_day"]=pd.to_numeric(frame[c],errors="coerce")/frame.days
     if "internal_rt_throughput_eur_mwh" in frame:
-        for c in ("internal_rt_throughput_eur_mwh","internal_extra_throughput_eur_mwh","internal_d1_throughput_eur_mwh"):
-            norm[c]=pd.to_numeric(frame[c],errors="coerce")
+        for c in ("internal_rt_throughput_eur_mwh","internal_extra_throughput_eur_mwh","internal_d1_throughput_eur_mwh","risk_alpha","risk_beta"):
+            if c in frame: norm[c]=pd.to_numeric(frame[c],errors="coerce")
         norm["ac_equivalent_full_cycles_day"]=frame.native_ac_throughput_kwh/(2*frame.capacity_kwh*frame.days)
         paired=[]
         measures=["adjusted_eur","native_cash_eur","native_ac_throughput_kwh","native_abs_imbalance_kwh"]
@@ -70,7 +96,10 @@ def summarize(out):
             joints=block[block.internal_rt_throughput_eur_mwh.notna()]
             for _,candidate in joints.iterrows():
                 for _,reference in block.iterrows():
-                    if reference.variant==candidate.variant or (reference.variant not in BASELINES and reference.internal_extra_throughput_eur_mwh!=0): continue
+                    if reference.variant==candidate.variant: continue
+                    strict_reference=reference.variant.startswith("19B_strict_thr")
+                    same_penalty=(reference.internal_rt_throughput_eur_mwh==candidate.internal_rt_throughput_eur_mwh)
+                    if reference.variant not in BASELINES and not (strict_reference and (same_penalty or reference.internal_extra_throughput_eur_mwh==0)): continue
                     if candidate.days!=reference.days: continue
                     paired.append(dict(season=season,seed=seed,variant=candidate.variant,reference=reference.variant,
                         **{m+"_delta_day":(candidate[m]-reference[m])/candidate.days for m in measures}))
@@ -104,6 +133,10 @@ def main():
     p.add_argument("--cycling-penalty",type=float,default=None,help="Extra regularization, in addition to realized degradation")
     p.add_argument("--throughput-sweep",nargs="+",type=float,metavar="EUR_MWH",
                    help="Compare only strict 19B at these TOTAL internal RT throughput costs, plus the two original benchmarks. Actual degradation remains 20 EUR/MWh.")
+    p.add_argument("--light-risk",nargs="*",choices=list(LIGHT_PROFILES),default=None,
+                   help="Enable lightweight risk profiles; no names selects all five")
+    p.add_argument("--risk-throughput",nargs="+",type=float,metavar="EUR_MWH",
+                   help="Subset of --throughput-sweep totals at which to add risk variants")
     p.add_argument("--salvage",type=float,default=.10626)
     a=p.parse_args()
     if (a.seeds<1 or a.epsilon<=0 or min(a.alpha,a.beta,*a.gains,a.salvage)<0
@@ -130,11 +163,19 @@ def main():
     if not np.isfinite(cycling) or cycling<0:
         p.error("Invalid cycling regularization")
     sweep=None
+    sweep_settings=None
+    if (a.light_risk is not None) != (a.risk_throughput is not None):
+        p.error("--light-risk and --risk-throughput must be specified together")
+    if a.light_risk is not None and a.throughput_sweep is None:
+        p.error("Lightweight risk comparisons require --throughput-sweep")
     if a.throughput_sweep is not None:
         if a.cycling_penalty is not None or a.variants!=list(NAMES) or a.models is not None:
             p.error("Throughput sweep fixes variants to strict 19B and original benchmarks, no --cycling-penalty or --models")
         try: sweep=sweep_variants(a.throughput_sweep,degradation)
         except ValueError as exc: p.error(str(exc))
+        if a.light_risk is not None:
+            try: sweep,sweep_settings=add_light_profiles(sweep,a.risk_throughput,a.light_risk,degradation)
+            except ValueError as exc: p.error(str(exc))
         variants=[*sweep,*BASELINES]
     env=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=degradation)
     if env.episode_len!=96 or not np.isclose(env.market.dt_h,.25) or env.options.settlement!="v2":
@@ -157,6 +198,9 @@ def main():
     if sweep is not None:
         config["throughput_sweep_extra_by_variant"]=sweep
         config["interpretation"]="19B strict-only paired throughput sweep; same native degradation for all variants"
+        if sweep_settings is not None:
+            config["sweep_risk_profiles"]=sweep_settings
+            config["interpretation"]="Paired strict and lightweight risk sweep; same native degradation for all variants"
     if a.resume:
         if not (a.out/"manifest.json").is_file(): p.error("No manifest to resume")
         if json.loads((a.out/"manifest.json").read_text(encoding="utf-8"))["config"]!=config:
@@ -183,6 +227,14 @@ def main():
                                   (NAMES[3],0.,a.beta),(NAMES[4],a.alpha,a.beta))}
         if sweep is not None:
             policies={n:policies["19B_strict"] for n in sweep}
+            if sweep_settings is not None:
+                # Share each immutable policy across its selected throughput costs.
+                by_profile={"strict":policies[next(iter(sweep))]}
+                for n,setting in sweep_settings.items():
+                    profile=setting["profile"]
+                    if profile not in by_profile:
+                        by_profile[profile]=SyntheticPolicy(samples,a.epsilon,setting["alpha"],setting["beta"],a.confidence)
+                    policies[n]=by_profile[profile]
         risk={}
         for cache in caches.values():
             for key,(dam,_) in cache.items():
@@ -247,6 +299,9 @@ def main():
                     internal_extra_throughput_eur_mwh=run_cycling if name in sweep else None,
                     internal_rt_throughput_eur_mwh=degradation+run_cycling if name in sweep else None,
                     internal_d1_throughput_eur_mwh=float(agents[0].config.throughput_penalty_eur_mwh) if agents else None)
+                if sweep_settings is not None:
+                    setting=sweep_settings.get(name,{})
+                    row.update(risk_profile=setting.get("profile"),risk_alpha=setting.get("alpha"),risk_beta=setting.get("beta"))
             atomic_json(a.out/"completed"/f"{season}_seed{seed}_{name}.json",row)
             print(f"{season} {name} seed={seed} adjusted={row['adjusted_eur']:.2f} "
                   f"imbalance={row['native_abs_imbalance_kwh']:.1f} kWh",flush=True)
