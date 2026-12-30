@@ -35,10 +35,38 @@ VARIANTS=(("reserve10",.10,None),("reserve20",.20,None),("reserve30",.30,None),
           ("terminal150",None,.15),("terminal220",None,.22),("combined",.25,.15))
 
 def read(p): return json.loads(p.read_text(encoding="utf-8"))
+
+def checkpoint(p,kind):
+    """Treat unreadable per-job markers as incomplete; never touch the manifest."""
+    if not p.is_file():return None
+    try:
+        data=read(p)
+        if kind=="inventory":
+            valid=isinstance(data,list) and bool(data) and all(isinstance(row,dict) and
+                {"initial_soc","relative_value_eur","native_cash_eur"}<=row.keys() for row in data)
+        elif kind=="all":
+            valid=isinstance(data,dict) and set(data)=={"d1","intraday","intraday_context"} and all(
+                isinstance(v,list) for v in data.values())
+        elif kind=="branch":
+            valid=isinstance(data,dict) and isinstance(data.get("branch"),dict) and isinstance(data.get("context"),dict) and "suffix_value_eur" in data["branch"]
+        elif kind=="rollout":
+            valid=isinstance(data,dict) and {"native_cash_eur","native_final_soc"}<=data.keys()
+        else:raise ValueError(f"Unknown checkpoint type: {kind}")
+        if not valid:raise ValueError(f"Invalid {kind} checkpoint schema")
+        return data
+    except (ValueError,UnicodeDecodeError) as exc:
+        # Keep a uniquely named invalid marker for diagnosis wherever possible.
+        bad=p.with_name(p.name+f".corrupt-{time.time_ns()}")
+        p.replace(bad)
+        print(f"Corrupt checkpoint; replaying only unfinished work: {p} ({exc})",flush=True)
+        return None
+
 def write(p,x):
     p.parent.mkdir(parents=True,exist_ok=True)
     t=p.with_suffix(p.suffix+".tmp")
-    t.write_text(json.dumps(x,indent=2,default=lambda y:y.item() if isinstance(y,np.generic) else str(y)),encoding="utf-8")
+    with t.open("w",encoding="utf-8") as f:
+        json.dump(x,f,indent=2,default=lambda y:y.item() if isinstance(y,np.generic) else str(y))
+        f.flush();os.fsync(f.fileno())
     t.replace(p)
 
 def windows(env,fs,train_count=0,val_count=0,smoke=False):
@@ -144,16 +172,18 @@ def seasonal_bank(env,fs,manifest,month):
 
 def cached_rollout(env,days,seed,soc,agent_for,folder):
     marker=folder/"result.json"
-    if marker.is_file():return read(marker)
-    # This folder is solely a generated job. Incomplete native trace is replayed.
-    if folder.exists():shutil.rmtree(folder)
+    saved=checkpoint(marker,"rollout")
+    if saved is not None:return saved
+    # Preserve the interrupted generated trace outside the active job folder.
+    # The fresh replay writes a new marker and never uses a partial CSV.
+    if folder.exists():folder.rename(folder.with_name(folder.name+f".incomplete-{time.time_ns()}"))
     folder.mkdir(parents=True)
     result=native_rollout(env,days,seed,soc,agent_for,folder)
     write(marker,result);return result
 
 def fast_day(env,fs,agent_for,day,seed,baseline,daydir,slots,socs,tail,verify):
     def path(t,soc):return daydir/"branches"/f"t{t}_soc{soc:g}.json"
-    pending=[(t,soc) for t in slots for soc in socs if not path(t,soc).exists()]
+    pending=[(t,soc) for t in slots for soc in socs if checkpoint(path(t,soc),"branch") is None]
     checked=0;deferred=[]
     try:
         for t,soc,branch,ctx in replay_branches(env,fs,agent_for,day,seed,pending,baseline,tail,intraday_context):
@@ -179,7 +209,7 @@ def collect(env,fs,r,seed,agent_for,args,m):
     marker=dest/"inventory.json"
     socs=m["soc_grid"];horizon=m["horizon_days"]
     common=m["seed_terminal_eur_kwh"];cap=env.plant.battery.e_max_kwh
-    if not marker.exists():
+    if checkpoint(marker,"inventory") is None:
         rows=[]
         for soc in socs:
             result=cached_rollout(env,r["days"],seed,soc,agent_for,dest/f"inventory_soc{soc:g}")
@@ -191,7 +221,7 @@ def collect(env,fs,r,seed,agent_for,args,m):
         write(marker,rows)
     if args.stage=="inventory":return True,0
     done=dest/"all_values.json"
-    if done.exists():return True,0
+    if checkpoint(done,"all") is not None:return True,0
     extra={"d1":[],"intraday":[],"intraday_context":[]}
     variants=VARIANTS if not args.smoke else VARIANTS[:1]
     day_slots=m["intraday_slots"];intraday_socs=m["intraday_soc_grid"]
@@ -231,8 +261,8 @@ def collect(env,fs,r,seed,agent_for,args,m):
             group=[];features=None
             for soc in intraday_socs:
                 path=daydir/"branches"/f"t{t}_soc{soc:g}.json"
-                if path.exists():job=read(path)
-                else:
+                job=checkpoint(path,"branch")
+                if job is None:
                     branch,z=intraday_branch(env,fs,agent_for,day,seed,t,soc,baseline,common)
                     job=dict(branch=branch,context=z);write(path,job)
                 branch,z=job["branch"],job["context"]
@@ -255,10 +285,12 @@ def assemble(args,fs,env,m,finish):
         has_inventory=False
         for seed in m["seeds"]:
             job=args.out/"jobs"/r["origin"]/f"seed{seed}"
-            if not (job/"inventory.json").exists():complete=False;continue
-            rows.extend(read(job/"inventory.json"));has_inventory=True
-            if not (job/"all_values.json").exists():complete=False;continue
-            for k,v in read(job/"all_values.json").items():extra[k].extend(v)
+            inv=checkpoint(job/"inventory.json","inventory")
+            if inv is None:complete=False;continue
+            rows.extend(inv);has_inventory=True
+            all_values=checkpoint(job/"all_values.json","all")
+            if all_values is None:complete=False;continue
+            for k,v in all_values.items():extra[k].extend(v)
         if has_inventory:
             for kind in ("midnight_t70","early48h"):ctxs.append(context_row(fs,env,r["days"][0],kind))
     for f,data in [("labels",rows),("contexts",ctxs),*((k+"_labels",v) for k,v in extra.items())]:
@@ -390,9 +422,13 @@ def main():
         for key in ("OMP_NUM_THREADS","OPENBLAS_NUM_THREADS","MKL_NUM_THREADS","NUMEXPR_NUM_THREADS"):
             os.environ[key]="1"
         executor=ProcessPoolExecutor(max_workers=args.workers,initializer=init_worker,initargs=(args.xlsx,))
-    marker="inventory.json" if args.stage=="inventory" else "all_values.json"
-    total=sum(not (args.out/"jobs"/r["origin"]/f"seed{seed}"/marker).exists()
-              for r in origins for seed in seeds)
+    def job_complete(r,seed):
+        folder=args.out/"jobs"/r["origin"]/f"seed{seed}"
+        if checkpoint(folder/"inventory.json","inventory") is None:return False
+        return args.stage=="inventory" or checkpoint(folder/"all_values.json","all") is not None
+    # Validate aggregate markers before starting workers, including on resume.
+    completed={(r["origin"],seed) for r in origins for seed in seeds if job_complete(r,seed)}
+    total=len(origins)*len(seeds)-len(completed)
     def report(result):
         nonlocal n
         r,seed,seconds,supported,checked,stats=result;n+=1
@@ -417,7 +453,7 @@ def main():
         for month in sorted({r["month"] for r in origins}):
             selected=[r for r in origins if r["month"]==month]
             pending=[(r,seed) for r in selected for seed in seeds if not
-                     (args.out/"jobs"/r["origin"]/f"seed{seed}"/marker).exists()]
+                     (r["origin"],seed) in completed]
             if args.max_jobs:pending=pending[:max(0,args.max_jobs-n)]
             if not pending:continue
             _,value,caches,risk,meta=seasonal_bank(env,fs,m,month)
