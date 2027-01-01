@@ -36,12 +36,18 @@ SOCS = [.05, .275, .5, .725, .95]
 SLOTS = [40, 56, 72, 88]
 
 
-def make_teacher(env, fs, cache, probs, policy, value):
-    a = PilotAgent(env, fs, cache, [], "original", True, True, value, .5, 25.,
+def make_teacher(env, fs, cache, probs, policy, value, model=None, day=None):
+    cls=PilotAgent
+    if model is not None:
+        from exp21_value import learned_class
+        cls=learned_class()
+    a = cls(env, fs, cache, [], "original", True, True, value, .5, 25.,
         backed_trade=False, rt_tracking="all", imbalance_reward=False,
         synthetic_policy=policy, synthetic_probabilities=probs,
         audit_sidc=False, midnight_value=TAIL, feasibility_recovery=True,
         cycling_penalty_eur_mwh=40.)
+    if model is not None:
+        a.value_model=model; a.value_day=int(day)
     a.config.reserve_buffer_mode = "proportional"
     a.config.feasibility_recovery = True
     a.config.terminal_energy_value_eur_per_kwh = TAIL
@@ -106,8 +112,8 @@ def features(env, fs, a, obs, day, g, b):
     return z
 
 
-def reset(env, fs, day, seed, cache, probs, policy, value):
-    a = make_teacher(env,fs,cache,probs,policy,value)
+def reset(env, fs, day, seed, cache, probs, policy, value, model=None):
+    a = make_teacher(env,fs,cache,probs,policy,value,model,day)
     a.reset()
     obs,_ = env.reset(options={"day":int(day),"soc_init":.5,"activation_seed":int(seed)})
     return a, obs
@@ -154,8 +160,8 @@ def suffix(e, a, o, b, soc):
                         int(a.fallback_steps)==start_fallback and short<=1e-7 and violation<=1e-5))
 
 
-def slow(env, fs, day, seed, cache, probs, policy, value, b, soc, prefix):
-    a,o=reset(env,fs,day,seed,cache,probs,policy,value)
+def slow(env, fs, day, seed, cache, probs, policy, value, b, soc, prefix, model=None):
+    a,o=reset(env,fs,day,seed,cache,probs,policy,value,model)
     for t in range(b):
         o,r,info=step(env,a,o,t)
         np.testing.assert_allclose([r,env.battery.soc,info["scheduled_position_kw"]],
@@ -170,7 +176,7 @@ def collect(env,fs,row,seed,cache,probs,policy,value,args,verify=False):
     start=time.perf_counter()
     # Do not let cache hits hide prefix-copy errors during parity verification.
     configure_solve(args.cache_identical_solves and not verify,args.profile_solves)
-    a,o=reset(env,fs,day,seed,cache,probs,policy,value)
+    a,o=reset(env,fs,day,seed,cache,probs,policy,value,args.teacher_spec)
     origins={b-H:b for b in args.branch_slots}
     contexts={}; prefix=[]; audit=None
     for t in range(max(args.branch_slots)+1):
@@ -190,7 +196,7 @@ def collect(env,fs,row,seed,cache,probs,policy,value,args,verify=False):
                         # Keep the main prefix intact: use separate native env.
                         proto=load_protocol(ROOT/"configs/journal.yaml")
                         e=make_task_env("T1-Nominal",protocol=proto,c_thr_eur_mwh=20.)
-                        label=slow(e,fs,day,seed,cache,probs,policy,value,b,soc,prefix)
+                        label=slow(e,fs,day,seed,cache,probs,policy,value,b,soc,prefix,args.teacher_spec)
                     else:
                         label=suffix(e,branch,bo,b,soc)
                     write(path,dict(label=label))
@@ -210,7 +216,7 @@ def collect(env,fs,row,seed,cache,probs,policy,value,args,verify=False):
         prefix.append([r,float(env.battery.soc),float(info["scheduled_position_kw"])])
     if audit:
         b,soc,expected,pr=audit
-        actual=slow(env,fs,day,seed,cache,probs,policy,value,b,soc,pr)
+        actual=slow(env,fs,day,seed,cache,probs,policy,value,b,soc,pr,args.teacher_spec)
         for k in expected:
             np.testing.assert_allclose(actual[k],expected[k],atol=1e-4,rtol=0.,
                                        err_msg=f"Snapshot parity {k}")
@@ -260,7 +266,16 @@ def main():
     p.add_argument("--smoke",action="store_true")
     p.add_argument("--cache-identical-solves",action="store_true")
     p.add_argument("--profile-solves",action="store_true")
+    p.add_argument("--teacher-model",type=Path,help="Approved selection.json from a completed development comparison")
     args=p.parse_args()
+    args.teacher_spec=None
+    teacher_name=TEACHER
+    if args.teacher_model:
+        selection=read(args.teacher_model)
+        if not selection.get("approved") or not selection.get("model"):
+            p.error("Teacher must be a development-approved learned policy")
+        args.teacher_spec=selection["model"]
+        teacher_name=selection["variant"]+"_"+file_hash(args.teacher_model)[:12]
     if args.smoke:
         args.train_per_month=args.val_per_month=1;args.seeds=1
         args.branch_slots=[48];args.soc_grid=[.05,.5,.95]
@@ -286,7 +301,7 @@ def main():
     print(pd.DataFrame(rows).groupby(["month","split"]).size().to_string(),flush=True)
     print(f"Maximum jobs={len(rows)*len(seeds)}, labels={len(rows)*len(seeds)*len(args.branch_slots)*len(args.soc_grid)} before cold-start exclusions",flush=True)
     if args.plan_only:return
-    settings=dict(teacher=TEACHER, horizon_slots=H,slots=args.branch_slots,socs=args.soc_grid,
+    settings=dict(teacher=teacher_name, horizon_slots=H,slots=args.branch_slots,socs=args.soc_grid,
         seeds=seeds,rows=rows,excluded=excluded,train_months=list(TRAIN_MONTHS),
         holdout_months=list(HOLDOUT_MONTHS),actual_degradation_eur_mwh=20.,
         internal_throughput_eur_mwh=60.,midnight_value_eur_kwh=TAIL,
@@ -297,6 +312,9 @@ def main():
                                  ROOT/"experiment5_regime_aware/synthetic_settlement.py")},
         label="realized suffix cash excluding fixed DAM/capacity revenue + midnight salvage",
         information_model="Exp19 SIDC proxy retained; origin features at b-32; labels at b")
+    if args.teacher_spec is not None:
+        settings["teacher_model"]=args.teacher_spec
+        settings["source_sha256"]["experiment14_hierarchical_value/exp21_value.py"]=file_hash(Path(__file__).with_name("exp21_value.py"))
     manifest=args.out/"manifest.json"
     if args.resume:
         m=read(manifest)
