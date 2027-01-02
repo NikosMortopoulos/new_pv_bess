@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 import numpy as np
 from .forecasting import signal
-from .safety import SyntheticPolicy
+from .safety import SyntheticPolicy, fit_training_spreads
 
 ROOT=Path(__file__).resolve().parents[1]
 HERE=Path(__file__).resolve().parent
@@ -41,11 +41,27 @@ class ParityTests(unittest.TestCase):
                 original=old[name]
                 if name=="native_rollout":
                     original.body=[n for n in original.body if not (isinstance(n,ast.ImportFrom) and n.module=="run_exp9_neutral")]
+                if name=="fit_training_spreads":
+                    # Equivalent local import replaces the two legacy runner imports.
+                    original.body=[n for n in original.body if not (isinstance(n,ast.ImportFrom) and n.module in {"run_mpc_horizons","run_stage3_skill"})]
+                    new.body=[n for n in new.body if not (isinstance(n,ast.ImportFrom) and n.module=="forecasting" and n.level==1)]
                 with self.subTest(module=mod,name=name):
                     self.assertEqual(ast.dump(new,include_attributes=False),ast.dump(original,include_attributes=False))
                 count+=1
         self.assertGreaterEqual(count,40)
         print(f"Matched {count} original function/class definitions")
+    def test_training_spreads(self):
+        class Features:
+            L=6
+            feat_names=["dam_t"]
+            SI=np.arange(6,dtype=float)
+            imb=np.array([10.,20.,30.,40.,50.,60.])
+            def block_features(self,s,g,end):
+                ix=np.arange(s+g,s+end)
+                return np.full((len(ix),1),5.),ix
+        samples=fit_training_spreads(Features(),[0],lambda day: day)
+        for actual,expected in zip(samples,([5.,15.],[25.,35.],[45.,55.])):
+            np.testing.assert_array_equal(actual,expected)
     def test_signal(self):
         np.testing.assert_allclose(signal([100,50],[20,-10],"D",True),[115,42.5])
     def test_adverse_settlement(self):
