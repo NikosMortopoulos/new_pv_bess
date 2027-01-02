@@ -187,8 +187,8 @@ def directional_penalties(stats, base, probability_weight, severity_weight):
 
 def fit_training_spreads(fs, train, start):
     """Reconstruct exactly the classifier's training-only unique-date regimes."""
-    from run_mpc_horizons import lookahead_matrix, GATE_STEP
-    from run_stage3_skill import label_si
+    # Lazy import: forecasting imports this module during initialization.
+    from .forecasting import lookahead_matrix, GATE_STEP, label_si
     X,ix=lookahead_matrix(fs,train,start,GATE_STEP)
     unique=np.unique(ix,return_index=True)[1]
     si=np.asarray(fs.SI[ix],float)[unique]
